@@ -448,8 +448,8 @@ struct MmFloat {
     }
 };
 
-template <typename Q>
-[[max_total_threads_per_threadgroup(Q::SG8 * 32)]]
+template <typename Q, uint Groups = 0>
+[[max_total_threads_per_threadgroup((Groups ? Groups : Q::SG8) * 32)]]
 kernel void mul_mm_dec_r8(
     const device uchar *w [[buffer(0)]],
     const device float *x [[buffer(1)]],
@@ -460,7 +460,7 @@ kernel void mul_mm_dec_r8(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr uint S = Q::SG8;
+    constexpr uint S = Groups ? Groups : Q::SG8;
     threadgroup union {
         half order[64];
         float2 part[S][MM_TILES][32];
@@ -575,3 +575,9 @@ MM_DEC("f16", MmFloat<half>)
 MM_DEC("bf16", MmFloat<float>)
 #undef MM_DEC
 #undef MM_ENTRY_POINTS
+
+// M5 Glimmer expansion projections have enough output parallelism
+// to reduce four partial sums per tile instead of eight.
+template [[host_name("muse_q6_expand")]] kernel void mul_mm_dec_r8<MmQ6, 4>(
+    const device uchar *, const device float *, device float *, constant MmParams &,
+    uint, uint, uint, uint);

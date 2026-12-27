@@ -29,7 +29,8 @@ int main(void) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     NSMutableString *source = [NSMutableString string];
     NSError *err = nil;
-    for (NSString *file in @[ @"common", @"matmul_pre", @"muse_m5" ]) {
+    for (NSString *file in
+         @[ @"common", @"matmul_dec", @"matmul_pre", @"muse_m5" ]) {
       NSString *path =
           [NSString stringWithFormat:@"src/kernels/%@.metal", file];
       NSString *contents =
@@ -71,10 +72,13 @@ int main(void) {
       return 1;
     }
     for (unsigned bits = 6; bits <= 8; bits += 2) {
-      for (int wide = 0; wide <= 1; ++wide) {
-        NSString *name = [NSString
-            stringWithFormat:wide ? @"muse_long_q%u" : @"muse_prompt_q%u",
-                             bits];
+      for (int path = 0; path < (bits == 6 ? 3 : 2); ++path) {
+        bool expand = path == 2, wide = path == 1;
+        NSString *name =
+            expand ? @"muse_q6_expand"
+                   : [NSString stringWithFormat:wide ? @"muse_long_q%u"
+                                                     : @"muse_prompt_q%u",
+                                                bits];
         id<MTLComputePipelineState> ps = [device
             newComputePipelineStateWithFunction:[lib newFunctionWithName:name]
                                           error:&err];
@@ -100,8 +104,9 @@ int main(void) {
           } else
             scale(weights + i, 1.f / 64);
         }
-        NSArray *sizes = wide ? @[ @256, @257, @383, @384, @385, @511, @512 ]
-                              : @[ @9, @32, @63, @64, @65, @129, @255 ];
+        NSArray *sizes = expand ? @[ @8 ]
+                         : wide ? @[ @256, @257, @383, @384, @385, @511, @512 ]
+                                : @[ @9, @32, @63, @64, @65, @129, @255 ];
         for (NSNumber *size in sizes) {
           unsigned m = size.unsignedIntValue;
           unsigned shape[] = {K, N, m, stride};
@@ -124,7 +129,8 @@ int main(void) {
           [e setBuffer:y offset:0 atIndex:2];
           [e setBytes:shape length:sizeof shape atIndex:3];
           unsigned tile = wide ? 128 : 64;
-          [e dispatchThreadgroups:MTLSizeMake(N / 64, (m + tile - 1) / tile, 1)
+          [e dispatchThreadgroups:MTLSizeMake(N / (expand ? 16 : 64),
+                                              (m + tile - 1) / tile, 1)
               threadsPerThreadgroup:MTLSizeMake(2 * tile, 1, 1)];
           [e endEncoding];
           [cb commit];
@@ -148,7 +154,8 @@ int main(void) {
           if (m < M && !isnan(outputs[m * N]))
             return 1;
         }
-        printf("PASS %s CPU/Metal, seven row counts\n", name.UTF8String);
+        printf("PASS %s CPU/Metal, %lu shapes\n", name.UTF8String,
+               (unsigned long)sizes.count);
       }
     }
   }

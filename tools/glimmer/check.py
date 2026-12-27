@@ -63,6 +63,36 @@ def main():
             raise RuntimeError("Replayed prompt or generation limit diverged")
         if run(ids + expected[:6], 9, len(ids) - 1) != expected[6:15]:
             raise RuntimeError("Extended prompt diverged")
+        # A long prefill must not evict the last short snapshot. Test a
+        # shorter common prefix too, since its packed KV stride differs.
+        short = [ids[0], *(ids[1:] * 40)[:120], ids[-1]]
+        long = [ids[0], *(ids[1:] * 150)[:300], ids[-1]]
+        if len(short) != 122 or len(long) != 302:
+            raise RuntimeError("Unexpected tokenization of smoke prompt")
+
+        def reset():
+            p.stdin.write(bytes(8))
+            p.stdin.flush()
+            if p.stdout.readline() != b"reset\n":
+                raise RuntimeError("Cache reset failed")
+
+        reset()
+        baseline = run(short, 12, 0)
+        run(long, 1, 0)
+        if run(short, 12, 121) != baseline:
+            raise RuntimeError("Snapshot replay diverged")
+        other = (
+            short[:81]
+            + [expected[0] if expected[0] != short[81] else expected[0] + 1]
+            + short[82:]
+        )
+        reference = run(other, 8, 81)
+        run(long, 1, 0)
+        if run(other, 8, 81) != reference:
+            raise RuntimeError("Partial snapshot restore diverged")
+        reset()
+        if run(short, 12, 0) != baseline:
+            raise RuntimeError("Snapshot survived reset or fresh prefill diverged")
         p.stdin.write(bytes(8))
         p.stdin.flush()
         if p.stdout.readline() != b"reset\n" or run(ids, 24, 0, [expected[0]]):
@@ -70,7 +100,9 @@ def main():
         p.stdin.close()
         if p.wait(timeout=30):
             raise RuntimeError("Worker teardown failed")
-    print("PASS greedy, verification, replay, continuation, reset, stop and shutdown")
+    print(
+        "PASS greedy, verification, replay, continuation, snapshot, reset, stop and shutdown"
+    )
 
 
 if __name__ == "__main__":

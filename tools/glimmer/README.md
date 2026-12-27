@@ -57,6 +57,13 @@ or cancellation. The worker reserves 131072 tokens plus verification space.
 The full context allocation has been tested. Retrieval has been checked at
 roughly 5000 tokens.
 
+When requests switch between short and long inputs, the worker can restore
+one saved short prefill. It reserves about 45 MiB for target KV and the
+five draft inputs for up to 255 tokens. It saves only fresh short prefills
+of at least 64 tokens, before generation. A restore requires at least 64
+identical leading token IDs. It rebuilds the draft cache from that exact
+prefix. Sending a reset invalidates both the live prefix and the snapshot.
+
 ## Optimized M5 profile
 
 Rebuild the plugin alongside the executable. Use the same environment for
@@ -75,7 +82,9 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   into half weights and accumulate in float. The worker resets the cache
   across the 256-token prompt boundary. For long suffixes it rounds shared
   prefix reuse down to eight tokens so full attention tiles stay aligned.
-  The last layer stops after the KV write during prefill.
+  The last layer stops after the KV write during prefill. Eight-row Q6_K
+  expansion products with 6656 inputs and 19968 outputs use four SIMD
+  groups per threadgroup on M5.
 * A positive `BLOOD_TREE` gives the selector temperature for ranking proposed
   paths. The recommended 0.9 slightly favors higher-scoring branches.
   A value of 1 uses the selector scores without rescaling. The
@@ -83,8 +92,10 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   itself, with RoPE positions assigned by depth. The worker compacts only
   the verified path in the KV cache and residual taps.
 * `BLOOD_ADAPTIVE` enables 16-row verification after two full eight-row
-  passes. The worker switches back when a wide pass commits fewer than 11
-  rows. A new request starts at eight rows. The larger batch requires the
+  passes. With tree proposals, the drafter sums estimated path probabilities
+  for both widths. If the wider tree predicts less than 32% more accepted
+  rows, the verifier uses its eight-row prefix. The worker also switches
+  back when a wide pass commits fewer than 11 rows. A new request starts at eight rows. The larger batch requires the
   updated plugin. Fixed 16-row verification was slower on ordinary prose.
 
 ## Iteration and profiling
@@ -92,6 +103,7 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 Run GPU tests serially. The matrix and verification checks need no model
 weights. The matrix check covers 28 combinations of format, input precision
 and row count against a scalar CPU reference, including partial tiles.
+The matrix check also covers the four-group Q6_K expansion kernel.
 The verification check compares batched attention with the streaming
 Metal reference for 8 and 16 rows, chains and trees, local and global
 layers, and seven prefix lengths. The synthetic timing sweep prints format, SIMD
@@ -116,7 +128,7 @@ Queue and synchronization time is elapsed host wait minus GPU execution.
 Encoding excludes the draft, cache compaction, tokenization and HTTP work.
 Run the complete score suite after changes to precision, caching or batching.
 
-## Local benchmark, 27–28 December 2026
+## Earlier local benchmark, 27–28 December 2026
 
 Apple M5 Max, 64 GB, Metal, same UD-Q6_K_XL target and Q4_K_M DFlash-2
 draft, greedy decoding and 131072 tokens allocated. Warm speed and first
@@ -149,3 +161,28 @@ tuning results. The private suites are separate from the public smoke and
 numerical checks. Longer contexts remain unverified. An independent
 unprofiled repeat at tree 1.0 measured 46.711 s general versus 49.665 s
 for llama.cpp and 6.584 s versus 6.830 s to first output on retrieval.
+
+## Repeat runs with the short prompt cache, 28 December 2026
+
+Same machine, weights, flags and test order as the earlier tree 0.9 run.
+Each row used a fresh process. Times exclude startup, warmup and grading.
+
+| Engine | Warm tokens/s | First output | General | Coding | Coding tokens/s | Coding checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| llama.cpp A | 43.55 | 175 ms | 49.805 s | 191.224 s | 62.93 | 478/520 |
+| Blood A | 46.76 | 73 ms | 46.236 s | 179.242 s | 69.05 | 518/520 |
+| llama.cpp B | 43.81 | 174 ms | 49.582 s | 190.411 s | 63.20 | 478/520 |
+| Blood B | 46.27 | 74 ms | 46.237 s | 179.534 s | 68.94 | 518/520 |
+
+All four runs passed 17/17 general cases. Both Blood runs retained all
+518 originally passing coding IDs. Both fresh controls lost 40 checks on
+one task. The chat template includes the current date. The speed prompt
+and all ten standalone coding prompts had matching token IDs across
+engines on the new date. The cause of the changed answers is unresolved.
+
+Comparing the slowest Blood time with the fastest llama.cpp time per case,
+Blood finished 29/30 tasks sooner and reached first output sooner on all
+17 general cases. Coding first output was not measured. The smallest
+completion lead was 15 ms. The remaining parser task took 21.55–21.60 s
+for 1317 generated tokens on Blood and 17.45–17.75 s for 1106 on llama.cpp.
+Both answers passed. Different output lengths account for most of the gap.

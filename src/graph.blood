@@ -744,6 +744,26 @@ pub fn Graph.enable_draft(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     gr.draft = true
 }
 
+/// Keep one short prefill across an intervening long request. Verification
+/// overwrites the live taps, so snapshot both the target KV and draft inputs
+/// before the first decode. No generated tokens enter this snapshot.
+pub fn Graph.save_prompt(gr: Graph, kv: Buf, features: Buf) needs { GpuSys } fails { GpuError } {
+    let n = gr.prefix_len
+    if !gr.draft || n == 0 || n >= 256 { fail GpuError { message: "invalid short snapshot" } }
+    gr.export_block(0, n, kv)?
+    features.copy_from(0, gr.taps, 0, n.to_u64()*133120)?
+}
+
+pub fn Graph.restore_prompt(mut gr: Graph, kv: Buf, features: Buf, saved: u32, matched: u32) needs { GpuSys } fails { GpuError } {
+    if !gr.draft || matched == 0 || matched > saved || saved >= 256 { fail GpuError { message: "invalid short prefix" } }
+    gr.reset()
+    // The exported head stride depends on the original snapshot length.
+    gr.import_block(0, saved, kv, 0)?
+    gr.truncate(matched)?
+    let empty: Vec<u32> = []
+    features.draft_step(matched, matched, 0, mut empty)?
+}
+
 /// Commit only the verified prefix. Unaccepted KV rows are overwritten next round.
 pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     let pos = gr.prefix_len
@@ -755,6 +775,14 @@ pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32>
     if !gr.draft || pos + width > gr.cap_p || accepted > 16 { fail GpuError { message: "invalid draft position" } }
     let guesses: Vec<u32> = Vec.filled(width.to_u64()-1, 0u32)
     gr.taps.draft_step(accepted, pos, anchor, mut guesses)?
+    // A wide draft may recommend its narrow prefix. Unused draft
+    // positions are discarded by the next step's ordinary cache rewind.
+    if width == 16 && guesses[14] == 0xFFFFFFFFu32 {
+        width = 8
+        gr.set_rows(width)?
+        gr.streak = 0
+        guesses = guesses[0..7].to_vec()
+    }
     let inputs: Vec<u32> = [anchor]
     let parents: Vec<u64> = [0u64]
     let positions: Vec<u32> = [pos]

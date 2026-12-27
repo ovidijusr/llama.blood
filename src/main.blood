@@ -424,6 +424,9 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
     let gr = Graph.open(g, m, cap, 1, width)?
     gr.enable_draft()?
     let last: Vec<u32> = []
+    let saved: Vec<u32> = []
+    let snapshot = g.buffer(gr.kv_bytes(255))?
+    let features = g.buffer(255 * 133120)?
     out("ready\n")?
     loop {
         let data = std.bytes.Bytes.new()
@@ -437,6 +440,7 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         if header == 0 && count == 0 {
             gr.reset()
             last = []
+            saved = []
             out("reset\n")?
             continue
         }
@@ -455,9 +459,22 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         // Align long prompt tiles so every full query group can use the SIMD store.
         if count-1-keep >= 256 { keep -= keep % 8 }
         if width == 16 { gr.set_rows(8)? }
-        gr.truncate(keep.to_u32())?
         let start = std.perf.now_ns()
+        let matched: u64 = 0
+        if count <= 256 && keep == 0 {
+            while matched < saved.len() && matched+1 < count && saved[matched] == ids[matched] { matched += 1 }
+        }
+        // A restored prefix must save at least one tile, including the cost
+        // of replaying the draft features. A reset invalidates both caches.
+        if matched >= 64 {
+            gr.restore_prompt(snapshot, features, saved.len().to_u32(), matched.to_u32())?
+            keep = matched
+        } else { gr.truncate(keep.to_u32())? }
         gr.prefill(ids[keep..count-1])?
+        if keep == 0 && count > 64 && count <= 256 {
+            gr.save_prompt(snapshot, features)?
+            saved = ids[0..count-1].to_vec()
+        }
         let t1 = std.perf.now_ns()
         let cur = ids[count-1]
         let used = 0u32

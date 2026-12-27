@@ -8,13 +8,14 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv expand: Option<Pipe>, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
     MatmulPipes {
         q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
+        expand: if r == 8 && s.heads == 32 && s.kv_heads == 2 && g.info(6) == 1 { .Some(g.pipeline("muse_q6_expand", s.consts())?) } else { .None },
         q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", s.consts())?,
         q4_k: g.pipeline("mul_mm_dec_q4_K_r$r", s.consts())?,
         q8_0: g.pipeline("mul_mm_dec_q8_0_r$r", s.consts())?,
@@ -25,10 +26,11 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
 }
 
 pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let expand = t.ggml_type == 14 && t.n_in == 6656 && t.n_out == 19968 && (match p.expand { .Some(_) => true, .None => false })
     let pipe = match t.ggml_type {
         2 => p.q4_0
         3 => p.q4_1
-        14 => p.q6_k
+        14 => if expand { p.expand ?? p.q6_k } else { p.q6_k }
         12 => p.q4_k
         8 => p.q8_0
         1 => p.f16
@@ -41,7 +43,7 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
     }
     // Threads and grid dimensions match `matmul_dec.metal` (r16 uses 32 output cols/TG, S=8 -> 256 threads).
-    let threads = if n_rows == 1 { 128u32 } else if n_rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
+    let threads = if n_rows == 1 || expand { 128u32 } else if n_rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
     let gx = t.n_out / out_tile
     e.pipe(pipe)?
     e.buf(0, w, t.off)?

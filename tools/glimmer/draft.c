@@ -75,6 +75,7 @@ static int propose_tree(const float *lattice, unsigned *out, float temperature,
     float probability;
     int depth, index;
   } nodes[16] = {{1, 0, 0}};
+  float expected = 1, narrow = 0;
   float frontier[16][16] = {0};
   for (int i = 0; i < width - 1; i++) {
     const struct node u = nodes[i];
@@ -95,6 +96,9 @@ static int propose_tree(const float *lattice, unsigned *out, float temperature,
           parent = k;
           choice = j;
         }
+    expected += best;
+    if (i == 6)
+      narrow = expected;
     frontier[parent][choice] = -1;
     int depth = nodes[parent].depth + 1;
     nodes[i + 1] = (struct node){best, depth, choice};
@@ -103,6 +107,11 @@ static int propose_tree(const float *lattice, unsigned *out, float temperature,
       return -8;
     out[i] = (unsigned)id | ((unsigned)(parent + 1) << 24);
   }
+  // The eight-row tree is a prefix of the wider best-first traversal.
+  // After paying for the proposal, a wide target pass costs about 32%
+  // more. A reserved non-token in the last slot requests the narrow path.
+  if (width == 16 && expected < 1.32f * narrow)
+    out[14] = UINT32_MAX;
   return 0;
 }
 

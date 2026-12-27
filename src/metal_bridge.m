@@ -270,7 +270,10 @@ int32_t bc_draft_step(uint64_t buf, uint32_t n, uint32_t pos, uint32_t anchor, u
         return bc_fail("invalid DFlash-2 batch");
     uint64_t start = ticks();
     if ((count==15 ? draft_wide : draft_step)(b.contents,n,pos,anchor,count ? out : NULL)) return bc_fail("DFlash-2 inference failed");
-    if (getenv("BLOOD_PROFILE")) fprintf(stderr, "blood_draft %u %u %zu %.4f\n",
-                                         n, pos, count, (ticks()-start)*1e-6);
+    if (getenv("BLOOD_PROFILE")) {
+        // Report the target width even if the 16-row proposal was pruned.
+        size_t used = count == 15 && out[14] == UINT32_MAX ? 7 : count;
+        fprintf(stderr, "blood_draft %u %u %zu %.4f\n", n, pos, used, (ticks()-start)*1e-6);
+    }
     return 0;
 }
