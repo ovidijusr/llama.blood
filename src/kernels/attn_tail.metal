@@ -143,7 +143,10 @@ kernel void attn_prefill(
     const uint g = tg.x;
     const uint q0 = tg.y * QB;
     if (q0 >= n) return;
-    const ulong kv_base = ulong(g) * p.prefix_cap * D;
+    // Muse splits 16 query heads into four tiles sharing the same KV head.
+    const bool muse = FC_HEADS == 32 && FC_KV_HEADS == 2 && D == 128;
+    const uint window = muse ? p.n_prefix_parts : 0;
+    const ulong kv_base = ulong(muse ? g / 4 : g) * p.prefix_cap * D;
     k += kv_base;
     v += kv_base;
 
@@ -156,7 +159,9 @@ kernel void attn_prefill(
         threadgroup float2 mz[SG * R];
         for (uint qi = 0; q0 + qi < n; qi++) {
             const ulong row = ulong(q0 + qi) * FC_HEADS + g * R;
-            attn_stream_n<R, D, SG>(q + row * D, k, v, p.pos0 + q0 + qi + 1, p.scale, s, mz, tid, sg, lane);
+            const uint end = p.pos0 + q0 + qi + 1;
+            const uint skip = window && end > window ? end-window : 0;
+            attn_stream_n<R, D, SG>(q + row * D, k + skip*D, v + skip*D, end-skip, p.scale, s, mz, tid, sg, lane);
             for (uint c = tid; c < R * D; c += D) {
                 const float z = mz[c / D].y;
                 out[row * D + c] = z > 0.0f ? s[c] / z : 0.0f;
@@ -187,7 +192,8 @@ kernel void attn_prefill(
     const uint odd = total_kv % ATTN_TILE;
     const uint odd_at = total_kv - odd - last;
 
-    for (uint t0 = 0; t0 <= last; t0 += BLOCK) {
+    const uint first_block = window && total_kv-QB >= window ? (total_kv-QB+1-window)/BLOCK*BLOCK : 0;
+    for (uint t0 = first_block; t0 <= last; t0 += BLOCK) {
         const uint used = min(BLOCK, total_kv - t0);
         const uint tiles = used / ATTN_TILE;
 
@@ -219,7 +225,7 @@ kernel void attn_prefill(
         const uint tok = t0 + sg * ATTN_SIMD + lane;
         const uint tok_base = p.pos0 + q0;
         for (uint r = 0; r < M; r++) {
-            const bool valid = tok <= tok_base + (r % QB);
+            const bool valid = tok <= tok_base + (r % QB) && (!window || tok+window > tok_base+(r%QB));
             const float top = simd_max(valid ? own[r * BLOCK + lane] * p.scale : -FLT_MAX);
             if (lane == 0) sg_top[sg][r] = top;
         }
@@ -237,7 +243,7 @@ kernel void attn_prefill(
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint r = 0; r < M; r++) {
-            const bool valid = tok <= tok_base + (r % QB);
+            const bool valid = tok <= tok_base + (r % QB) && (!window || tok+window > tok_base+(r%QB));
             const float w = valid ? precise::exp(own[r * BLOCK + lane] * p.scale - sg_m[sg][r]) : 0.0f;
             own[r * BLOCK + lane] = w;
             const float sum = simd_sum(w);

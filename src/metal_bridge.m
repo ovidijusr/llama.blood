@@ -21,6 +21,8 @@ static const char bc_msl[] = {
 #embed "kernels/attn_tail.metal"
     ,
 #embed "kernels/ops.metal"
+    ,
+#embed "kernels/muse_m5.metal"
     , 0};
 
 static _Thread_local char bc_err[2048];
@@ -44,6 +46,14 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         return 0;
     }
 }
+static bool muse_m5(id<MTLDevice> d) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        return [d supportsFamily:MTLGPUFamilyApple10] && getenv("BLOOD_M5_PROMPT") != NULL;
+    }
+#endif
+    return false;
+}
 uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     id<MTLDevice> d = BC_OBJ(id<MTLDevice>, dev);
     switch (what) {
@@ -51,6 +61,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 1: return d.recommendedMaxWorkingSetSize;
         case 2: return d.currentAllocatedSize;
         case 3: return [d supportsFamily:MTLGPUFamilyApple9];
+        case 6: return muse_m5(d);
         case 5: return (uint64_t)getpagesize();
         default: return 0;
     }
@@ -119,6 +130,11 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
         NSError *e = nil;
         MTLCompileOptions *o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion3_2;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            if (muse_m5(BC_OBJ(id<MTLDevice>, dev))) o.languageVersion = MTLLanguageVersion4_0;
+        }
+#endif
         id<MTLLibrary> l = [BC_OBJ(id<MTLDevice>, dev) newLibraryWithSource:@(bc_msl) options:o error:&e];
         if (!l) return bc_fail_ns(e, "shader compile failed");
         *out_lib = bc_keep(l);
@@ -215,3 +231,27 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     }
 }
 void bc_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uintptr_t)h; (void)o; } }
+
+#include <dlfcn.h>
+// CLI only. Keep the optional library outside the regular Metal build.
+static int (*draft_step)(const float *, unsigned, unsigned, unsigned, unsigned *);
+int32_t bc_draft_open(const uint8_t *lib, size_t nl, const uint8_t *model, size_t nm,
+                      const uint8_t *draft, size_t nd, uint32_t cap) {
+    if (!nl || lib[0]!='/' || nl>=PATH_MAX || nm>=PATH_MAX || nd>=PATH_MAX)
+        return bc_fail("draft module requires an absolute path, paths must fit PATH_MAX");
+    char l[PATH_MAX]={0}, m[PATH_MAX]={0}, d[PATH_MAX]={0};
+    memcpy(l,lib,nl); memcpy(m,model,nm); memcpy(d,draft,nd);
+    void *handle = dlopen(l,RTLD_NOW|RTLD_LOCAL);
+    if (!handle) return bc_fail(dlerror());
+    int (*start)(const char*,const char*,unsigned) = dlsym(handle,"muse_open");
+    draft_step = dlsym(handle,"muse_step");
+    if (!start || !draft_step || start(m,d,cap)) return bc_fail("cannot initialize DFlash-2 module");
+    return 0;
+}
+int32_t bc_draft_step(uint64_t buf, uint32_t n, uint32_t pos, uint32_t anchor, uint32_t *out, size_t count) {
+    id<MTLBuffer> b = BC_OBJ(id<MTLBuffer>,buf);
+    if (!draft_step || (count && count!=7) || (size_t)n*33280*4>b.length)
+        return bc_fail("invalid DFlash-2 batch");
+    if (draft_step(b.contents,n,pos,anchor,count ? out : NULL)) return bc_fail("DFlash-2 inference failed");
+    return 0;
+}

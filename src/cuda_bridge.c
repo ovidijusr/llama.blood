@@ -681,3 +681,10 @@ void bc_release(uint64_t h) {
     }
     free(p);
 }
+
+int32_t bc_draft_open(const uint8_t *l,size_t a,const uint8_t *m,size_t b,const uint8_t *d,size_t c,uint32_t cap) {
+    (void)l; (void)a; (void)m; (void)b; (void)d; (void)c; (void)cap; return -1;
+}
+int32_t bc_draft_step(uint64_t b,uint32_t n,uint32_t p,uint32_t a,uint32_t *o,size_t c) {
+    (void)b; (void)n; (void)p; (void)a; (void)o; (void)c; return -1;
+}

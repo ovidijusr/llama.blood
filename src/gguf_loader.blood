@@ -73,7 +73,7 @@ priv fn vector_type_ok(t: u32) -> bool { t == 0 }
 
 priv fn need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
     let t = need_tensor(index, refs, name)?
-    if !weight_type_ok(t.ggml_type) {
+    if !weight_type_ok(t.ggml_type) && !(t.ggml_type == 13 && name.ends_with(".attn_gate.weight")) {
         fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
     }
     if t.n_in != want_in || t.n_out != want_out {
@@ -136,7 +136,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    let muse = arch == "muse-glimmer"
+    if !muse && arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
@@ -147,7 +148,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let it = gguf.TensorIter.new(info)
     while it.next(head) is .Some(t) {
         let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
-        if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
+        if !(muse && t.elem_type == 13 && name.ends_with(".attn_gate.weight")) && !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
             fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
         }
         if t.n_dims == 0 || t.n_dims > 4 {
@@ -206,13 +207,28 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
+    if muse {
+        if n_layers != 52 || n_embd != 6656 || n_ff != 19968 || heads != 32 || kv_heads != 2 || head_dim != 128 || n_vocab != 202048 ||
+            need_u32(head, "$arch.attention.sliding_window")? != 2048 || need_f32(head, "$arch.final_logit_softcapping")? != 20.0f32 ||
+            need_f32(head, "$arch.logit_scale")? != 0.19611613f32 {
+            fail GpuError { message: "expected Muse Glimmer 1.5 30B" }
+        }
+        let .Some(pattern) = gguf.get_array_info(head, "$arch.attention.sliding_window_pattern") else { fail GpuError { message: "missing Glimmer attention pattern" } }
+        if pattern.count != 52 || pattern.data_offset + 52 > head.len() { fail GpuError { message: "invalid Glimmer attention pattern" } }
+        for i in 0u64..52 {
+            if (head[pattern.data_offset + i] != 0) != (i % 4 != 3) { fail GpuError { message: "unsupported Glimmer attention pattern" } }
+        }
+    }
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if muse || arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if muse || arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_gate: if muse { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
+            post_attn: if muse { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
+            post_ffn: if muse { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
@@ -229,6 +245,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
     let config = Config {
+        glimmer: muse,
         split_rope: arch == "qwen3",
         layers: n_layers,
         n_embd: n_embd,

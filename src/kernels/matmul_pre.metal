@@ -89,6 +89,23 @@ struct PreQ4_K {
     }
 };
 
+// Q5_K adds a plane of high bits to the Q4_K scale/min layout.
+struct PreQ5_K {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device uchar *b = row + ulong(k / 256) * 176;
+        const uint j = k % 256 / 32;
+        const device uchar *sc = b + 4;
+        const uint ls = j < 4 ? sc[j] & 63u : (sc[j+4] & 15u) | ((sc[j-4] >> 6) << 4);
+        const uint lm = j < 4 ? sc[j+4] & 63u : (sc[j+4] >> 4) | ((sc[j] >> 6) << 4);
+        const float d = pre_half(b) * ls, m = pre_half(b + 2) * lm;
+        for (uint t = 8*part; t < 8*part+8; ++t) {
+            uint lo = (b[48 + 32*(j/2) + t] >> (4*(j%2))) & 15;
+            uint hi = (b[16+t] >> j) & 1;
+            ws_col[t*PRE_OS] = d * float(lo + 16*hi) - m;
+        }
+    }
+};
+
 struct PreQ8_0 {
     static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
         const device uchar *b = row + ulong(k / 32) * 34;
@@ -194,6 +211,7 @@ kernel void mul_mm_pre(
         uint2, uint, uint);
 MM_PRE("q4_0", PreQ4_0)
 MM_PRE("q4_1", PreQ4_1)
+MM_PRE("q5_K", PreQ5_K)
 MM_PRE("q6_K", PreQ6_K)
 MM_PRE("q4_K", PreQ4_K)
 MM_PRE("q8_0", PreQ8_0)

@@ -2,15 +2,22 @@
 namespace bcpp
 
 @derive(Copy)
-pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
+pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe, priv muse: bool }
 
 /// Threads per threadgroup: 4 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
 priv const ATTN_TAIL_THREADS: u32 = 128
 
 pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    AttnTailPipes.for_model(g, s, false)?
+}
+
+pub fn AttnTailPipes.for_model(g: Gpu, s: Shape, muse: bool) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    if muse {
+        return AttnTailPipes { muse: true, tail: g.pipeline("muse_gate", s.consts())?, prefill: g.pipeline("attn_prefill_r4_d128", s.consts())? }
+    }
     let r = s.heads / s.kv_heads
     AttnTailPipes {
-        tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
+        muse: false, tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
         prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?,
     }
 }
@@ -39,5 +46,6 @@ pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnPara
     e.buf(3, out.buf, out.off)?
     e.params(4, a.words())?
     e.params(5, [n])?
-    e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+    let tiles = if p.muse { 8u32 } else { s.kv_heads }
+    e.dispatch([tiles, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
 }

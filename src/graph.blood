@@ -33,6 +33,9 @@ pub struct Graph {
     priv tail: AttnTailPipes
     priv mm: MatmulPipes
     priv mm_pre: MatmulPrePipes
+    priv draft: bool
+    priv taps: Buf
+    priv tap_pipe: Pipe
     priv inv_freq: Buf
     priv shared_k: Buf
     priv shared_v: Buf
@@ -73,7 +76,7 @@ priv fn open_row_pipes(g: Gpu, c: Config, rows: u32) -> RowPipes needs { GpuSys 
     let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
     let ops = OpsPipes.open(g, s)?
     if c.split_rope { ops = ops.split_rope() }
-    RowPipes { shape: s, ops: ops, attn: AttnPipes.open(g, s)?, tail: AttnTailPipes.open(g, s)?, mm: MatmulPipes.open(g, s)? }
+    RowPipes { shape: s, ops: ops, attn: AttnPipes.for_model(g, s, c.glimmer)?, tail: AttnTailPipes.for_model(g, s, c.glimmer)?, mm: MatmulPipes.open(g, s)? }
 }
 
 /// What `Graph.debug_forward` returns for `tokens` of length `n`.
@@ -98,12 +101,13 @@ priv fn bytes_f32(b: [u8]) -> Vec<f32> {
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
+    if !c.glimmer && c.heads == 32 && c.kv_heads == 2 { fail GpuError { message: "unsupported non-Glimmer GQA ratio 16" } }
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
     let p = open_row_pipes(g, c, rows)?
     let s = p.shape
-    let mm_pre = MatmulPrePipes.open(g, s)?
+    let mm_pre = MatmulPrePipes.for_model(g, s, m.config.glimmer)?
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
     // rope_freqs the divisor is 1; the loader refuses a scaled model that lacks them.
@@ -119,7 +123,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         let val = std.f64.exp(-step * ln_base) / f
         inv.push_u32_le(val.to_f32().to_bits())
     }
-    let inv_freq = g.buffer(half * 4)?
+    // Global layers skip RoPE. The second bank has zero angles.
+    if c.glimmer { for _ in 0u64..half { inv.push_u32_le(0) } }
+    let inv_freq = g.buffer(inv.len())?
     inv_freq.write(0, inv)?
 
     let l = c.layers.to_u64()
@@ -162,6 +168,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         tail: p.tail,
         mm: p.mm,
         mm_pre: mm_pre,
+        draft: false,
+        taps: inv_freq,
+        tap_pipe: p.attn.prefix,
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
         shared_v: g.buffer(shared_bytes)?,
@@ -223,6 +232,10 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
     let c = gr.config
     let ly = gr.layers[li]
     let ne = n * c.n_embd
+    if c.glimmer {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.w, ly.post_attn.off), at(gr.o, 0), n, c.n_embd, 1e-8f32)?
+        e.barrier()?
+    }
     gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     e.barrier()?
     gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
@@ -232,6 +245,10 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
     e.barrier()?
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
+    if c.glimmer {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.w, ly.post_ffn.off), at(gr.o, 0), n, c.n_embd, 1e-8f32)?
+        e.barrier()?
+    }
     if next_norm_off != 0 {
         gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     } else {
@@ -241,7 +258,7 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
 }
 
 priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
-    if pre { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
+    if (pre && !(gr.draft && n == 8)) || t.ggml_type == 13 { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
 }
 
 /// Qwen3 only: RMS norm of each query and key head in place, before the rotation.
@@ -267,24 +284,43 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
     }
+    if from == 0 && c.glimmer {
+        // Glimmer normalizes token embeddings without a learned weight.
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
         e.barrier()?
     }
     for li in from..to {
         let ly = gr.layers[li]
+        if gr.draft && li % 12 == 2 {
+            e.pipe(gr.tap_pipe)?
+            e.buf(0, gr.x, 0)?
+            e.buf(1, gr.taps, 0)?
+            e.params(2, [(li / 12).to_u32()])?
+            e.dispatch([7u32, n, 1u32], [256u32, 1u32, 1u32])?
+        }
         let kv_off = li * layer_bytes
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
+        if c.glimmer { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, true)? }
         e.barrier()?
+        let freq = if c.glimmer && li % 4 == 3 { 256u64 } else { 0u64 }
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, freq), at(gr.pos, 0), n)?
         gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+            at(gr.inv_freq, freq), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
         e.barrier()?
-        gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
-        e.barrier()?
+        if c.glimmer {
+            gr.muse_attention(e, a, n, li, kv_off, 0)?
+            e.barrier()?
+        } else {
+            gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+            e.barrier()?
+        }
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
         e.barrier()?
         let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
@@ -324,11 +360,21 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
         let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
-        gr.put_prefill(tokens[i..end], pos0)?
+        // Causality isolates padding. Never commit padded KV or draft features.
+        let pad = gr.draft && n < 8 && pos0 + 8 <= gr.cap_p
+        if pad {
+            let rows = tokens[i..end].to_vec()
+            while rows.len() < 8 { rows.push(0) }
+            gr.put_prefill(rows, pos0)?
+        } else { gr.put_prefill(tokens[i..end], pos0)? }
         let e = gr.g.begin()?
-        gr.enc_prefill(e, n, pos0, 0, gr.layers.len())?
+        gr.enc_prefill(e, if pad { 8u32 } else { n }, pos0, 0, gr.layers.len())?
         gr.finish(e)?
         gr.prefix_len += n
+        if gr.draft {
+            let empty: Vec<u32> = []
+            gr.taps.draft_step(n, gr.prefix_len, 0, mut empty)?
+        }
         i = end
     }
 }
@@ -485,6 +531,11 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
     }
+    if from == 0 && c.glimmer {
+        // Glimmer normalizes token embeddings without a learned weight.
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
         e.barrier()?
@@ -496,17 +547,24 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
+        if c.glimmer { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, false)? }
         e.barrier()?
+        let freq = if c.glimmer && li % 4 == 3 { 256u64 } else { 0u64 }
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, freq), at(gr.pos, 0), n)?
         gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+            at(gr.inv_freq, freq), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
         e.barrier()?
-        gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
-        gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
-        e.barrier()?
-        gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
-        e.barrier()?
+        if c.glimmer {
+            gr.muse_attention(e, a, n, li, sh, tl)?
+            e.barrier()?
+        } else {
+            gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
+            gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+            e.barrier()?
+            gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+            e.barrier()?
+        }
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
         e.barrier()?
         let next_norm = if li + 1 < to {
@@ -525,6 +583,14 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         }
         gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
         e.barrier()?
+        if c.glimmer {
+            let count = n * c.n_vocab / 4
+            e.pipe(gr.attn.merge)?
+            e.buf(0, gr.logits, 0)?
+            e.params(1, [count])?
+            e.dispatch([(count + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e.barrier()?
+        }
         gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
     }
 }
@@ -620,4 +686,85 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
     gr.finish(e2)?
     let logits = read_f32(gr.logits, 0, c.n_vocab.to_u64())?
     DebugOut { layer0: layer0, logits: logits }
+}
+
+priv fn Graph.muse_attention(gr: Graph, e: Enc, a: AttnParams, n: u32, layer: u64, sh: u64, tl: u64) needs { GpuSys } fails { GpuError } {
+    if a.tail_cap == 0 && (n >= 256 || a.prefix_len > 2048) && n >= 8 {
+        let tiled = a
+        tiled.n_prefix_parts = if layer % 4 == 3 { 0u32 } else { 2048u32 }
+        gr.tail.enc_prefill(e, gr.shape, tiled, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.att, 0), n)?
+        e.barrier()?
+        e.pipe(gr.tail.tail)?
+        e.buf(0, gr.att, 0)?
+        e.buf(1, gr.gate, 0)?
+        e.dispatch([4*n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        return
+    }
+    e.pipe(gr.attn.prefix)?
+    e.buf(0, gr.qr, 0)?
+    e.buf(1, gr.shared_k, sh)?
+    e.buf(2, gr.shared_v, sh)?
+    e.buf(3, gr.tail_k, tl)?
+    e.buf(4, gr.tail_v, tl)?
+    e.buf(5, gr.tail_len, 0)?
+    e.buf(6, gr.gate, 0)?
+    e.buf(7, gr.att, 0)?
+    e.params(8, a.words())?
+    let window = if layer % 4 == 3 { 0u32 } else { 2048u32 }
+    e.params(9, [window])?
+    e.dispatch([32u32, n, 1u32], [32u32, 1u32, 1u32])?
+}
+
+pub fn Graph.enable_draft(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+    if !gr.config.glimmer || gr.rows != 8 { fail GpuError { message: "DFlash requires an eight-row Glimmer graph" } }
+    gr.taps = gr.g.buffer(512 * 33280 * 4)?
+    gr.tap_pipe = gr.g.pipeline("muse_tap", gr.shape.consts())?
+    gr.draft = true
+}
+
+/// Commit only the verified prefix. Unaccepted KV rows are overwritten next round.
+pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let pos = gr.prefix_len
+    if !gr.draft || pos + 8 > gr.cap_p || accepted > 8 { fail GpuError { message: "invalid draft position" } }
+    let guesses: Vec<u32> = Vec.filled(7, 0u32)
+    gr.taps.draft_step(accepted, pos, anchor, mut guesses)?
+    let inputs: Vec<u32> = [anchor]
+    for token in guesses { inputs.push(token) }
+    gr.put_prefill(inputs, pos)?
+    let e = gr.g.begin()?
+    gr.enc_prefill(e, 8, pos, 0, gr.layers.len())?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), 8, 6656, gr.config.norm_eps)?
+    e.barrier()?
+    gr.mat(e, gr.output, gr.xn, gr.logits, 8, false)?
+    e.barrier()?
+    // Positive scaling and tanh preserve the greedy order.
+    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), 8, gr.config.n_vocab)?
+    gr.finish(e)?
+    let raw: Vec<u8> = Vec.filled(32, 0u8)
+    gr.argmax.read(0, mut raw)?
+    let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..8]
+    let result = verified_tokens(guesses, actual)
+    gr.prefix_len += result.len().to_u32()
+    result
+}
+
+/// Include the target correction at the first mismatch, or its bonus token.
+priv fn verified_tokens(guesses: [u32], actual: [u32]) -> Vec<u32> {
+    let result: Vec<u32> = []
+    for i in 0u64..8 {
+        let t = actual[i]
+        result.push(t)
+        if i == 7 || t != guesses[i] { break }
+    }
+    result
+}
+
+test "Glimmer commits only the verified prefix and the target correction" {
+    let guesses = [1u32, 2, 3, 4, 5, 6, 7]
+    let miss = verified_tokens(guesses, [9u32, 2, 3, 4, 5, 6, 7, 8])
+    assert miss.len() == 1 && miss[0] == 9
+    let partial = verified_tokens(guesses, [1u32, 2, 9, 4, 5, 6, 7, 8])
+    assert partial.len() == 3 && partial[2] == 9
+    let full = verified_tokens(guesses, [1u32, 2, 3, 4, 5, 6, 7, 8])
+    assert full.len() == 8 && full[7] == 8
 }

@@ -267,7 +267,9 @@ test "the pre-tokenizer name picks the digit rule, and an unknown one is refused
     let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
     assert q.encode("2026", false) == [50u32, 48, 50, 54]
     assert l.encode("2026", false) == [258u32, 50, 54]
-    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe or qwen2")
+    let ink = try { Tokenizer.from_head(tiny_vocab("inkling2", ms))? } catch { GpuError { .. } => { assert false; return } }
+    assert ink.encode("2026", false) == [258u32, 50, 54]
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, inkling2 or qwen2")
 }
 
 test "user-defined tokens match in text, unused ones do not, and BOS follows the file" {

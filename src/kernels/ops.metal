@@ -88,7 +88,7 @@ kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w 
     k = 0;
     for (uint i = t; i < n4; i += nt, k++) {
         float4 v = (k < 4) ? reg[k] : xr[i];
-        o[i] = v * inv * wr[i];
+        o[i] = v * inv * (x == w ? float4(1.f) : wr[i]);
     }
 }
 
@@ -260,4 +260,49 @@ kernel void argmax(device const float4 *logits [[buffer(0)]], device uint *token
         for (ushort o = 16; o > 0; o /= 2) better(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
         if (lane == 0) token[row] = bi;
     }
+}
+
+// Muse 30B: one SIMD group per query head. Keep the online softmax and
+// weighted value in registers. Prefix and agent-local rows share one range.
+kernel void muse_attention(
+    device const float4 *q [[buffer(0)]], device const half4 *pk [[buffer(1)]],
+    device const half4 *pv [[buffer(2)]], device const half4 *tk [[buffer(3)]],
+    device const half4 *tv [[buffer(4)]], device const uint *lens [[buffer(5)]],
+    device const float4 *gate [[buffer(6)]], device float4 *out [[buffer(7)]],
+    constant AttnParams &a [[buffer(8)]], constant uint &window [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint h = group.x, row = group.y, kv = h / 16;
+    uint end = a.tail_cap ? a.prefix_len + lens[row] : a.pos0 + row + 1;
+    uint start = window && end > window ? end-window : 0;
+    uint dst = (row*32+h)*32+lane;
+    float4 query = q[dst]*a.scale;
+    float4 acc = 0;
+    float mx = -FLT_MAX, z = 0;
+    for (uint j = start; j < end; ++j) {
+        bool shared = j < a.prefix_len;
+        ulong i = shared ? (ulong(kv)*a.prefix_cap+j)*32+lane :
+            ulong(row)*(a.agent_stride/4)+(ulong(kv)*a.tail_cap+j-a.prefix_len)*32+lane;
+        float score = simd_sum(dot(query, float4(shared ? pk[i] : tk[i])));
+        float next = max(mx,score);
+        float old = fast::exp(mx-next), w = fast::exp(score-next);
+        acc = acc*old + w*float4(shared ? pv[i] : tv[i]);
+        z = z*old+w;
+        mx = next;
+    }
+    out[dst] = acc / (z*(1.f + precise::exp(-gate[dst])));
+}
+
+kernel void muse_logits(device float4 *x [[buffer(0)]], constant uint &n [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i<n) x[i] = 20.f * precise::tanh(x[i]*(0.1961161345243454f/20.f));
+}
+
+kernel void muse_tap(device const float4 *src [[buffer(0)]], device float4 *dst [[buffer(1)]],
+                     constant uint &slot [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 1664) dst[(gid.y*5+slot)*1664+gid.x] = src[gid.y*1664+gid.x];
+}
+
+kernel void muse_gate(device float4 *att [[buffer(0)]], device const float4 *gate [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    att[i] /= 1.f + precise::exp(-gate[i]);
 }

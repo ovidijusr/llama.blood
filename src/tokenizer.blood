@@ -22,6 +22,7 @@ pub struct Tokenizer {
     /// Whether a prompt starts with BOS.
     pub add_bos: bool
     /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen.
+    pub inkling: bool
     pub max_digits: u64
     /// End-of-generation tokens: `eos` plus the turn and text end markers the vocabulary has.
     pub eog: Vec<u32>
@@ -29,7 +30,7 @@ pub struct Tokenizer {
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
+    ["<|eot|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.
@@ -166,9 +167,9 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
     let max_digits: u64 = match pre {
-        "llama-bpe" => 3
+        "llama-bpe" | "inkling2" => 3
         "qwen2" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe or qwen2" }
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, inkling2 or qwen2" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
@@ -214,6 +215,7 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         bos: bos_id(head, eos)?,
         eos: eos,
         add_bos: adds_bos(head),
+        inkling: pre == "inkling2",
         max_digits: max_digits,
         eog: [],
     }
@@ -356,10 +358,26 @@ priv fn contraction(s: [u32], i: u64) -> u64 {
 
 /// End of the pre-token that starts at code point `i`: the llama-bpe rules, tried in order. The qwen2
 /// rules differ only in `max_digits`.
-priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
+priv fn split_end(s: [u32], i: u64, max_digits: u64, inkling: bool) -> u64 {
     let n = s.len()
     let c = s[i]
-    if c == '\'' {
+    if inkling {
+        // o200k words allow one prefix, an uppercase run, a lowercase run
+        // and a contraction. Modifier letters and marks belong to both runs.
+        let skip = !is_nl(c) && !is_unicode_letter(c) && !is_unicode_number(c)
+        let start = if skip && i+1 < n && (ink_upper(s[i+1]) || ink_lower(s[i+1])) { i+1 } else { i }
+        let end = start
+        while end < n && ink_upper(s[end]) { end += 1 }
+        while end < n && ink_lower(s[end]) { end += 1 }
+        if end > start {
+            if end < n && s[end] == 39 {
+                let size = contraction(s, end)
+                if size > 0 { return end + 1 + size }
+            }
+            return end
+        }
+    }
+    if !inkling && c == '\'' {
         let size = contraction(s, i)
         if size > 0 { return i + 1 + size }
     }
@@ -376,7 +394,7 @@ priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
     j = if c == ' ' { i + 1 } else { i }
     if j < n && is_other(s[j]) {
         while j < n && is_other(s[j]) { j += 1 }
-        while j < n && is_nl(s[j]) { j += 1 }
+        while j < n && (is_nl(s[j]) || (inkling && s[j] == '/')) { j += 1 }
         return j
     }
     while j < n && is_space(s[j]) { j += 1 }
@@ -403,7 +421,7 @@ priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u
     let s = cps.view_of()
     let st: u64 = 0
     while st < cps.len() {
-        let end = split_end(s, st, tok.max_digits)
+        let end = split_end(s, st, tok.max_digits, tok.inkling)
         bpe(tok, b[offs[st]..offs[end]], mut out)
         st = end
     }
@@ -505,4 +523,12 @@ pub fn Utf8Decoder.finish(mut d: Utf8Decoder) -> str {
     for _b in d.pending { out.push("\u{FFFD}") }
     d.pending.clear()
     out
+}
+
+test "inkling2 separates camel case and keeps contractions and slash tails" {
+    assert split_end([97u32, 98, 67, 100], 0, 3, true) == 2
+    assert split_end([97u32, 98, 67, 100], 0, 3, false) == 4
+    assert split_end([73u32, 39, 109], 0, 3, true) == 3
+    assert split_end([33u32, 10, 47, 97], 0, 3, true) == 3
+    assert split_end([97u32, 0x301, 122], 0, 3, true) == 3
 }

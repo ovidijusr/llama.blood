@@ -1,4 +1,4 @@
-"""Writes src/unicode_tables.blood: merged codepoint ranges for Unicode categories L and N.
+"""Writes src/unicode_tables.blood: merged codepoint ranges for letter, number and o200k word categories.
 
 These match `is_l` and `is_n` in tests/ref_tokenizer.py (first letter of unicodedata.category).
 Whitespace is a fixed list in ref_tokenizer.py, so it needs no table.
@@ -13,7 +13,7 @@ import unicodedata
 def ranges(major):
     out = []
     for cp in range(0x110000):
-        if unicodedata.category(chr(cp))[0] != major:
+        if not unicodedata.category(chr(cp)).startswith(major):
             continue
         if out and out[-1][1] == cp - 1:
             out[-1][1] = cp
@@ -36,6 +36,11 @@ def main():
 
 {table("LETTER_RANGES", l)}
 {table("NUMBER_RANGES", n)}
+{table("INK_UPPER", ranges(("Lu", "Lt", "Lm", "Lo", "M")))}
+{table("INK_LOWER", ranges(("Ll", "Lm", "Lo", "M")))}
+pub fn ink_upper(cp: u32) -> bool {{ in_ranges(INK_UPPER, cp) }}
+pub fn ink_lower(cp: u32) -> bool {{ in_ranges(INK_LOWER, cp) }}
+
 priv fn in_ranges(rs: [[u32; 2]], cp: u32) -> bool {{
     let lo: u64 = 0
     let hi: u64 = rs.len()

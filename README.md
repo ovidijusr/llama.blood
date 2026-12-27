@@ -2,6 +2,8 @@
 
 # llama.blood
 
+[Experimental Muse Glimmer 1.5 Q6 for Apple Silicon](tools/glimmer/README.md)
+
 **LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
 
 Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together**
