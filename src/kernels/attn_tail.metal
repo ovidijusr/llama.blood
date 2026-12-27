@@ -236,7 +236,7 @@ kernel void attn_prefill(
             const float old = sg_m[sg][lane];
             float m = old;
             for (uint i = 0; i < SG; i++) m = max(m, sg_top[i][lane]);
-            const float f = precise::exp(old - m);
+            const float f = muse ? fast::exp(old - m) : precise::exp(old - m);
             sg_m[sg][lane] = m;
             sg_z[sg][lane] *= f;
             if (sg == 0) rescale[lane * ATTN_TILE + lane % ATTN_TILE] = f;
@@ -244,7 +244,8 @@ kernel void attn_prefill(
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint r = 0; r < M; r++) {
             const bool valid = tok <= tok_base + (r % QB) && (!window || tok+window > tok_base+(r%QB));
-            const float w = valid ? precise::exp(own[r * BLOCK + lane] * p.scale - sg_m[sg][r]) : 0.0f;
+            const float score = own[r * BLOCK + lane] * p.scale - sg_m[sg][r];
+            const float w = valid ? (muse ? fast::exp(score) : precise::exp(score)) : 0.0f;
             own[r * BLOCK + lane] = w;
             const float sum = simd_sum(w);
             if (lane == 0) sg_z[sg][r] += sum;

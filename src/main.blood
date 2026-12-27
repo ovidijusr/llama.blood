@@ -452,6 +452,8 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         // Draft cache uses a sliding window, so rebuild after long divergent tails.
         // Rebuild at the short/long boundary to avoid mixing differently tiled prefixes.
         if gr.prefix_len > 2048 || (last.len() >= 256) != (count-1 >= 256) { keep = 0 }
+        // Align long prompt tiles so every full query group can use the SIMD store.
+        if count-1-keep >= 256 { keep -= keep % 8 }
         if width == 16 { gr.set_rows(8)? }
         gr.truncate(keep.to_u32())?
         let start = std.perf.now_ns()

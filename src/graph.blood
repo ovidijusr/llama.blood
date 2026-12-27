@@ -244,11 +244,13 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
     }
     gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     e.barrier()?
+    if pre { gr.mm_pre.prepare(e, gr.xn, n, c.n_embd)? }
     gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
     gr.mat(e, ly.ffn_up, gr.xn, gr.up, n, pre)?
     e.barrier()?
     gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), n * c.n_ff)?
     e.barrier()?
+    if pre { gr.mm_pre.prepare(e, gr.act, n, c.n_ff)? }
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
     if c.glimmer {
@@ -309,6 +311,7 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
             e.dispatch([7u32, n, 1u32], [256u32, 1u32, 1u32])?
         }
         let kv_off = li * layer_bytes
+        gr.mm_pre.prepare(e, gr.xn, n, c.n_embd)?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
@@ -331,6 +334,7 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
             gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
             e.barrier()?
         }
+        gr.mm_pre.prepare(e, gr.att, n, c.heads*c.head_dim)?
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
         e.barrier()?
         let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }

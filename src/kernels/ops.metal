@@ -320,7 +320,23 @@ kernel void muse_verify(
     float4 acc = 0;
     float mx = -FLT_MAX, z = 0;
     ulong base = ulong(kv)*a.prefix_cap*32+lane;
-    for (uint j = start+sg; j < end; j+=4) {
+    // Process four shared keys per lane before updating the running
+    // maximum. Keep the masked candidate tail on the scalar path.
+    uint j = start+sg;
+    for (; j+12 < a.pos0; j+=16) {
+        ulong i = base+ulong(j)*32;
+        float4 scores;
+        for (uint t=0;t<4;t++)
+            scores[t]=simd_sum(dot(query,float4(pk[i+128*t])));
+        float next = max(mx,max(max(scores.x,scores.y),max(scores.z,scores.w)));
+        float old = fast::exp(mx-next);
+        float4 w = fast::exp(scores-next);
+        acc *= old;
+        for (uint t=0;t<4;t++) acc += w[t]*float4(pv[i+128*t]);
+        z = z*old+dot(w,float4(1));
+        mx = next;
+    }
+    for (; j < end; j+=4) {
         if (tree && j>=a.pos0 && !(mask & (1u << (j-a.pos0)))) continue;
         ulong i = base+ulong(j)*32;
         float score = simd_sum(dot(query, float4(pk[i])));

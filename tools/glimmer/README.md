@@ -68,10 +68,14 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 ```
 
 * `BLOOD_M5_PROMPT` enables Metal 4 tensor operations on Apple family 10
-  using a macOS 26+ SDK. Each tile reads float activations directly, unpacks
-  Q6_K or Q8_0 into half weights and accumulates in float. The last layer
-  stops after the KV write during prefill. The cache is rebuilt when
-  crossing the 256-token prompt boundary.
+  using a macOS 26+ SDK. The 64-row kernel reads float activations directly.
+  For eligible prefill chunks of 256–512 rows the 128-row kernel uses a
+  256-element inner tile. It packs activations to half once per input,
+  then shares them across projections. Both kernels unpack Q6_K or Q8_0
+  into half weights and accumulate in float. The worker resets the cache
+  across the 256-token prompt boundary. For long suffixes it rounds shared
+  prefix reuse down to eight tokens so full attention tiles stay aligned.
+  The last layer stops after the KV write during prefill.
 * A positive `BLOOD_TREE` gives the selector temperature for ranking proposed
   paths. A value of 1 uses the selector scores without rescaling. The
   target always decodes greedily. Each row attends to its ancestors and
@@ -84,14 +88,19 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 
 ## Iteration and profiling
 
-Run GPU tests serially. The matrix check needs no model weights. It checks
-both packed formats against a scalar CPU reference on six row counts,
-including partial tiles. The synthetic timing sweep prints format, SIMD
+Run GPU tests serially. The matrix and verification checks need no model
+weights. The matrix check covers 28 combinations of format, input precision
+and row count against a scalar CPU reference, including partial tiles.
+The verification check compares batched attention with the streaming
+Metal reference for 8 and 16 rows, chains and trees, local and global
+layers, and seven prefix lengths. The synthetic timing sweep prints format, SIMD
 groups, input width, output width and median microseconds per dispatch.
 
 ```sh
 clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/check_prompt.m -o build/check_prompt
 build/check_prompt
+clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/check_verify.m -o build/check_verify
+build/check_verify
 clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/sweep.m -o build/sweep
 build/sweep
 BLOOD_PROFILE=1 ./blood_cpp generate "$MODEL" --prompt 'Explain how a telescope works.' -n 192 \
@@ -112,17 +121,28 @@ Apple M5 Max, 64 GB, Metal, same UD-Q6_K_XL target and Q4_K_M DFlash-2
 draft, greedy decoding and 131072 tokens allocated. Warm speed and first
 output are medians of three 192-token runs. Suite times are from one full
 run per configuration and exclude model loading. The original Blood row
-is from the earlier baseline. The last two runs used the same test order.
+is from the earlier baseline. The control and both optimized runs used the same test order.
 
 | Engine | Warm tokens/s | First output | General | Coding | Coding tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Original Blood | 39.21 | 77 ms | 69.486 s | 253.535 s | 48.81 |
 | llama.cpp b13725 | 43.62 | 175 ms | 50.115 s | 199.559 s | 62.32 |
-| Blood with all three M5 flags | 44.79 | 75 ms | 50.074 s | 186.954 s | 66.55 |
+| Blood at 0e500b6 | 44.79 | 75 ms | 50.074 s | 186.954 s | 66.55 |
+| Blood with packed prompts and batched attention | 45.68 | 75 ms | 46.735 s | 181.095 s | 68.30 |
 
 All runs scored 17/17 general and 518/520 across 13 coding tasks.
-The optimized run retained every previously passing case. General time
-was effectively tied. On the 4978-token retrieval prompt, first output
-took 8.572 s in optimized Blood and 6.893 s in llama.cpp. Longer contexts
-remain unverified. These are local workload results. The private suites
-are separate from the public smoke and matrix checks.
+The last run retained every previously passing case. It finished 16 of
+17 general cases and all 13 coding tasks faster than the control. The
+indexing case took 3.041 s versus 2.995 s. The 4978-token lookup took
+6.561 s to first output versus 6.893 s on llama.cpp and 8.572 s at
+0e500b6. Including launch, warmup, speed samples and grading, the full
+harness took 252.19 s versus 274.21 s for llama.cpp.
+
+These are individual measurements on a local workload. Small differences
+can reverse on repeat runs. Longer contexts remain unverified. The
+private suites are separate from the public smoke and numerical checks.
+
+With profiling disabled, the general suite repeat measured 46.711 s
+versus 49.665 s, with the same 16 of 17 timing wins. The lookup reached
+first output in 6.584 s versus 6.830 s. Warm generation measured 45.34
+versus 43.41 tokens/s. The indexing case was 82 ms slower on repeat.
