@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -16,7 +17,7 @@ def emit(**obj):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
-def prepare(tok, req):
+def prepare(tok, req, context=131072):
     stop = req.get("stop") or []
     if isinstance(stop, str):
         stop = [stop]
@@ -39,7 +40,7 @@ def prepare(tok, req):
     limit = req["max_new_tokens"]
     if (
         type(limit) is not int
-        or not 0 < limit <= 131072 - len(ids)
+        or not 0 < limit <= context - len(ids)
         or any(type(t) is not int or not 0 <= t < 202048 for t in ids)
     ):
         raise ValueError("Invalid token or context length")
@@ -51,7 +52,12 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--tokenizer", required=True)
+    parser.add_argument(
+        "--context", type=int, default=os.getenv("BLOOD_CONTEXT", "131072")
+    )
     args = parser.parse_args()
+    if not 2048 <= args.context <= 131072:
+        parser.error("--context must be between 2048 and 131072")
     tok = Tokenizer.from_file(args.tokenizer)
     root = Path(__file__).resolve().parents[2]
     cmd = [
@@ -60,6 +66,7 @@ def main():
         args.model,
         args.model.with_name("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
         root / "build/draft.dylib",
+        str(args.context),
     ]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         if p.stdout.readline() != b"ready\n":
@@ -82,7 +89,7 @@ def main():
                         raise RuntimeError("Cache reset failed")
                     emit(**{"closed" if req["op"] == "close" else "reset": True})
                     continue
-                ids, limit, stops = prepare(tok, req)
+                ids, limit, stops = prepare(tok, req, args.context)
             except (TypeError, ValueError, KeyError) as err:
                 emit(error=str(err))
                 continue

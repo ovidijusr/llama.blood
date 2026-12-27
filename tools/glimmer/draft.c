@@ -85,8 +85,10 @@ static int propose_tree(const float *lattice, unsigned *out, float temperature,
       hi = fmaxf(hi, scores[j]);
     for (int j = 0; j < 16; j++)
       sum += frontier[i][j] = expf((scores[j] - hi) / temperature);
+    // Discount each extra edge to limit overconfident deep proposals.
+    // The target still verifies every token with greedy decoding.
     for (int j = 0; j < 16; j++)
-      frontier[i][j] *= u.probability / sum;
+      frontier[i][j] *= u.probability * 0.94f / sum;
     float best = -1;
     int parent = 0, choice = 0;
     for (int k = 0; k <= i; k++)

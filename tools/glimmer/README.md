@@ -54,6 +54,12 @@ prompt segments without the initial BOS for chat. The caller owns the Muse
 chat template and tool parsing. The raw CLI chat templates do not cover Muse.
 There is one shared prefix cache per worker, no named sessions, image input
 or cancellation. The worker reserves 131072 tokens plus verification space.
+For quick local tests use `--context 32768` or `BLOOD_CONTEXT=32768`.
+That saves 4.875 GiB in shared target K/V buffers. The supported range
+is 2048–131072. The worker rejects requests whose input including BOS
+plus requested output exceeds the configured context. It never silently
+shortens a request. Use the default for full comparisons.
+
 The full context allocation has been tested. Retrieval has been checked at
 roughly 5000 tokens.
 
@@ -84,11 +90,15 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   prefix reuse down to eight tokens so full attention tiles stay aligned.
   The last layer stops after the KV write during prefill. Eight-row Q6_K
   expansion products with 6656 inputs and 19968 outputs use four SIMD
-  groups per threadgroup on M5.
+  groups per threadgroup on M5. For Q8_0 prefill batches spanning
+  three 64-row tiles (129–192 rows), the original Metal kernel keeps
+  its reduction order. This can change the greedy continuation and
+  increases cold prefill time on some prompts.
 * A positive `BLOOD_TREE` gives the selector temperature for ranking proposed
   paths. The recommended 0.9 slightly favors higher-scoring branches.
-  A value of 1 uses the selector scores without rescaling. The
-  target always decodes greedily. Each row attends to its ancestors and
+  At 1 the selector logits are unchanged. After normalization each
+  additional edge discounts the estimated path probability by 6%.
+  The target always decodes greedily. Each row attends to its ancestors and
   itself, with RoPE positions assigned by depth. The worker compacts only
   the verified path in the KV cache and residual taps.
 * `BLOOD_ADAPTIVE` enables 16-row verification after two full eight-row
@@ -186,3 +196,38 @@ Blood finished 29/30 tasks sooner and reached first output sooner on all
 completion lead was 15 ms. The remaining parser task took 21.55–21.60 s
 for 1317 generated tokens on Blood and 17.45–17.75 s for 1106 on llama.cpp.
 Both answers passed. Different output lengths account for most of the gap.
+
+## Three-tile Q8 and discounted draft paths, 28 December 2026
+
+Two fresh Blood processes ran the complete low-effort suite against both
+b13725 controls from the preceding table. All four runs used a 131072-token
+context, the same test order and the same template date.
+
+| Run | Warm tokens/s | Warm first output | General | Coding | Scored total | Coding checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blood A | 45.89 | 73 ms | 46.013 s | 173.783 s | 219.796 s | 518/520 |
+| Blood B | 45.66 | 73 ms | 46.098 s | 172.509 s | 218.607 s | 518/520 |
+
+Both runs passed 17/17 general tasks and retained every original coding
+pass. The slower Blood run for each task beat the faster llama.cpp run
+on all 30 completion times and all 17 measured first-output times. The
+smallest lead was 28 ms. Across the scored suite the slowest Blood total
+was 8.42% below the fastest control total, 239.993 s. Including loading,
+warmup, throughput samples and grading, Blood took 242.541–243.942 s.
+
+The parser task took 16.10–16.20 s for 1105 tokens with all 40 checks
+passing. Most of the improvement over the previous Blood build came
+from a shorter greedy continuation following the change in Q8 reduction
+order. The tradeoff was a slower cold warmup request, about 630–650 ms
+to first output compared with about 420 ms previously. These are local
+tuning results on two repeats. They do not predict every prompt or load.
+
+### Higher-effort coding
+
+A separate full quality run used the same build and weights, with
+`reasoning_effort` set to `medium` on all coding requests through the
+Muse chat adapter. General requests stayed at low effort. The original
+grader returned 17/17 general and 520/520 coding across 13 tasks, with
+one attempt each. Coding took 388.856 s, about 2.25 times the low-effort
+coding time. This run is excluded from the speed comparison. The raw
+worker takes rendered tokens, so the chat client sets reasoning effort.

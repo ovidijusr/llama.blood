@@ -32,6 +32,13 @@ class TestRequest(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 prepare(SimpleTokenizer(), self.req | overrides)
 
+    def test_smaller_context_rejects_overflow(self):
+        self.req["max_new_tokens"] = 32765
+        self.assertEqual(prepare(SimpleTokenizer(), self.req, 32768)[1], 32765)
+        self.req["max_new_tokens"] += 1
+        with self.assertRaises(ValueError):
+            prepare(SimpleTokenizer(), self.req, 32768)
+
     def test_context_limit_includes_bos(self):
         self.req["max_new_tokens"] = 131069
         self.assertEqual(prepare(SimpleTokenizer(), self.req)[1], 131069)

@@ -52,7 +52,10 @@ pub fn MatmulPrePipes.prepare(p: MatmulPrePipes, e: Enc, x: Buf, n_rows: u32, n_
 pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
     // The device-input kernel reads a full 128 by 64 weight tile.
     // The regular kernel handles partial weight tiles and tiny batches.
-    let m5 = p.tensor && n_rows > 8 && t.n_in % 128 == 0 && t.n_out % 64 == 0 && (t.ggml_type == 14 || t.ggml_type == 8)
+    // Three 64-row tiles use the original Q8 reduction order. Keep
+    // short batches and larger prefill tiles on the tensor path.
+    let q8_tensor = t.ggml_type == 8 && (n_rows <= 2 * PRE_R || n_rows > 3 * PRE_R)
+    let m5 = p.tensor && n_rows > 8 && t.n_in % 128 == 0 && t.n_out % 64 == 0 && (t.ggml_type == 14 || q8_tensor)
     let large = m5 && n_rows >= 256 && t.n_in <= 19968 && t.n_in % 256 == 0
     let pipe = match t.ggml_type {
         2 => p.q4_0
