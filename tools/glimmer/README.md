@@ -63,7 +63,7 @@ Rebuild the plugin alongside the executable. Use the same environment for
 the CLI and the worker. Unset the flags to use plain chain verification.
 
 ```sh
-export BLOOD_M5_PROMPT=1 BLOOD_TREE=1 BLOOD_ADAPTIVE=1
+export BLOOD_M5_PROMPT=1 BLOOD_TREE=0.9 BLOOD_ADAPTIVE=1
 python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 ```
 
@@ -77,7 +77,8 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   prefix reuse down to eight tokens so full attention tiles stay aligned.
   The last layer stops after the KV write during prefill.
 * A positive `BLOOD_TREE` gives the selector temperature for ranking proposed
-  paths. A value of 1 uses the selector scores without rescaling. The
+  paths. The recommended 0.9 slightly favors higher-scoring branches.
+  A value of 1 uses the selector scores without rescaling. The
   target always decodes greedily. Each row attends to its ancestors and
   itself, with RoPE positions assigned by depth. The worker compacts only
   the verified path in the KV cache and residual taps.
@@ -115,34 +116,36 @@ Queue and synchronization time is elapsed host wait minus GPU execution.
 Encoding excludes the draft, cache compaction, tokenization and HTTP work.
 Run the complete score suite after changes to precision, caching or batching.
 
-## Local benchmark, 27 December 2026
+## Local benchmark, 27–28 December 2026
 
 Apple M5 Max, 64 GB, Metal, same UD-Q6_K_XL target and Q4_K_M DFlash-2
 draft, greedy decoding and 131072 tokens allocated. Warm speed and first
 output are medians of three 192-token runs. Suite times are from one full
 run per configuration and exclude model loading. The original Blood row
-is from the earlier baseline. The control and both optimized runs used the same test order.
+is from the earlier baseline. All comparisons used the same test order.
 
 | Engine | Warm tokens/s | First output | General | Coding | Coding tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Original Blood | 39.21 | 77 ms | 69.486 s | 253.535 s | 48.81 |
 | llama.cpp b13725 | 43.62 | 175 ms | 50.115 s | 199.559 s | 62.32 |
 | Blood at 0e500b6 | 44.79 | 75 ms | 50.074 s | 186.954 s | 66.55 |
-| Blood with packed prompts and batched attention | 45.68 | 75 ms | 46.735 s | 181.095 s | 68.30 |
+| Packed prompts, tree 1.0 | 45.68 | 75 ms | 46.735 s | 181.095 s | 68.30 |
+| Packed prompts, tree 0.9 | 46.04 | 73 ms | 46.812 s | 180.787 s | 68.46 |
 
 All runs scored 17/17 general and 518/520 across 13 coding tasks.
-The last run retained every previously passing case. It finished 16 of
-17 general cases and all 13 coding tasks faster than the control. The
-indexing case took 3.041 s versus 2.995 s. The 4978-token lookup took
-6.561 s to first output versus 6.893 s on llama.cpp and 8.572 s at
-0e500b6. Including launch, warmup, speed samples and grading, the full
-harness took 252.19 s versus 274.21 s for llama.cpp.
+Tree 0.9 kept every previously passing case. It finished all 30 tasks
+faster than the full llama.cpp control. Total scored time was 227.599 s
+versus 249.674 s. Including setup, warmup, speed samples and grading, the
+full harness took 251.246 s versus 274.207 s. The 4978-token lookup took
+6.535 s to first output versus 6.893 s on llama.cpp and 8.572 s at 0e500b6.
 
-These are individual measurements on a local workload. Small differences
-can reverse on repeat runs. Longer contexts remain unverified. The
-private suites are separate from the public smoke and numerical checks.
+Small individual leads can reverse. The closest win was 9 ms. Indexing
+took 2.950 s versus 2.995 s for the full control and 2.946 s in a separate
+control repeat. First output was faster on 16 of 17 general cases. The
+first request after the long lookup took 71 ms longer to start.
 
-With profiling disabled, the general suite repeat measured 46.711 s
-versus 49.665 s, with the same 16 of 17 timing wins. The lookup reached
-first output in 6.584 s versus 6.830 s. Warm generation measured 45.34
-versus 43.41 tokens/s. The indexing case was 82 ms slower on repeat.
+The 0.9 selector was chosen after a four-case screen. These are local
+tuning results. The private suites are separate from the public smoke and
+numerical checks. Longer contexts remain unverified. An independent
+unprofiled repeat at tree 1.0 measured 46.711 s general versus 49.665 s
+for llama.cpp and 6.584 s versus 6.830 s to first output on retrieval.
