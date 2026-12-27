@@ -33,8 +33,11 @@ pub struct Graph {
     priv tail: AttnTailPipes
     priv mm: MatmulPipes
     priv mm_pre: MatmulPrePipes
+    priv streak: u32
+    priv branching: bool
     priv draft: bool
     priv taps: Buf
+    priv verify_pipe: Pipe
     priv tap_pipe: Pipe
     priv inv_freq: Buf
     priv shared_k: Buf
@@ -168,8 +171,11 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         tail: p.tail,
         mm: p.mm,
         mm_pre: mm_pre,
+        streak: 0,
+        branching: false,
         draft: false,
         taps: inv_freq,
+        verify_pipe: p.attn.prefix,
         tap_pipe: p.attn.prefix,
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
@@ -258,7 +264,7 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
 }
 
 priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
-    if (pre && !(gr.draft && n == 8)) || t.ggml_type == 13 { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
+    if (pre && !(gr.draft && n == gr.rows)) || t.ggml_type == 13 { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
 }
 
 /// Qwen3 only: RMS norm of each query and key head in place, before the rotation.
@@ -272,7 +278,7 @@ priv fn Graph.enc_qk_norm(gr: Graph, e: Enc, ly: Layer, n: u32) needs { GpuSys }
 
 /// Layers `from..to` of one prefill chunk of `n` tokens starting at shared position `pos0`.
 /// The inputs (tokens, pos, row_base) are already written.
-priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
+priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64, kv_only: bool) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
     let layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
@@ -306,7 +312,10 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
-        if c.glimmer { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, true)? }
+        // The last prefill layer needs only its cache. No subsequent
+        // layer or residual tap consumes its attention or feed-forward output.
+        let last_kv = kv_only && c.glimmer && li+1 == gr.layers.len()
+        if c.glimmer && !last_kv { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, true)? }
         e.barrier()?
         let freq = if c.glimmer && li % 4 == 3 { 256u64 } else { 0u64 }
         gr.enc_qk_norm(e, ly, n)?
@@ -314,6 +323,7 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
             at(gr.inv_freq, freq), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
         e.barrier()?
+        if last_kv { return }
         if c.glimmer {
             gr.muse_attention(e, a, n, li, kv_off, 0)?
             e.barrier()?
@@ -368,7 +378,7 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
             gr.put_prefill(rows, pos0)?
         } else { gr.put_prefill(tokens[i..end], pos0)? }
         let e = gr.g.begin()?
-        gr.enc_prefill(e, if pad { 8u32 } else { n }, pos0, 0, gr.layers.len())?
+        gr.enc_prefill(e, if pad { 8u32 } else { n }, pos0, 0, gr.layers.len(), true)?
         gr.finish(e)?
         gr.prefix_len += n
         if gr.draft {
@@ -665,11 +675,11 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
         let e = gr.g.begin()?
-        gr.enc_prefill(e, cn, pos0, 0, 1)?
+        gr.enc_prefill(e, cn, pos0, 0, 1, false)?
         gr.finish(e)?
         for x in read_f32(gr.x, 0, cn.to_u64() * ne)? { layer0.push(x) }
         let e2 = gr.g.begin()?
-        gr.enc_prefill(e2, cn, pos0, 1, nl)?
+        gr.enc_prefill(e2, cn, pos0, 1, nl, false)?
         gr.finish(e2)?
         gr.prefix_len += cn
         i = end
@@ -689,7 +699,7 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
 }
 
 priv fn Graph.muse_attention(gr: Graph, e: Enc, a: AttnParams, n: u32, layer: u64, sh: u64, tl: u64) needs { GpuSys } fails { GpuError } {
-    if a.tail_cap == 0 && (n >= 256 || a.prefix_len > 2048) && n >= 8 {
+    if !gr.branching && a.tail_cap == 0 && n >= 8 && (n > 8 || a.prefix_len > 2048) && !(gr.draft && n == gr.rows) {
         let tiled = a
         tiled.n_prefix_parts = if layer % 4 == 3 { 0u32 } else { 2048u32 }
         gr.tail.enc_prefill(e, gr.shape, tiled, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.att, 0), n)?
@@ -700,7 +710,8 @@ priv fn Graph.muse_attention(gr: Graph, e: Enc, a: AttnParams, n: u32, layer: u6
         e.dispatch([4*n, 1u32, 1u32], [256u32, 1u32, 1u32])?
         return
     }
-    e.pipe(gr.attn.prefix)?
+    let split = gr.draft && n == gr.rows && a.tail_cap == 0
+    e.pipe(if split { gr.verify_pipe } else { gr.attn.prefix })?
     e.buf(0, gr.qr, 0)?
     e.buf(1, gr.shared_k, sh)?
     e.buf(2, gr.shared_v, sh)?
@@ -712,12 +723,19 @@ priv fn Graph.muse_attention(gr: Graph, e: Enc, a: AttnParams, n: u32, layer: u6
     e.params(8, a.words())?
     let window = if layer % 4 == 3 { 0u32 } else { 2048u32 }
     e.params(9, [window])?
-    e.dispatch([32u32, n, 1u32], [32u32, 1u32, 1u32])?
+    e.buf(10, gr.pos, 0)?
+    e.params(11, [if gr.branching { gr.rows } else { 0u32 }])?
+    e.dispatch([32u32, n, 1u32], [if split { 128u32 } else { 32u32 }, 1u32, 1u32])?
 }
 
 pub fn Graph.enable_draft(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+    if gr.config.glimmer && gr.rows == 16 {
+        gr.open_row_sizes()?
+        gr.set_rows(8)?
+    }
     if !gr.config.glimmer || gr.rows != 8 { fail GpuError { message: "DFlash requires an eight-row Glimmer graph" } }
     gr.taps = gr.g.buffer(512 * 33280 * 4)?
+    gr.verify_pipe = gr.g.pipeline("muse_verify", gr.shape.consts())?
     gr.tap_pipe = gr.g.pipeline("muse_tap", gr.shape.consts())?
     gr.draft = true
 }
@@ -725,25 +743,64 @@ pub fn Graph.enable_draft(mut gr: Graph) needs { GpuSys } fails { GpuError } {
 /// Commit only the verified prefix. Unaccepted KV rows are overwritten next round.
 pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     let pos = gr.prefix_len
-    if !gr.draft || pos + 8 > gr.cap_p || accepted > 8 { fail GpuError { message: "invalid draft position" } }
-    let guesses: Vec<u32> = Vec.filled(7, 0u32)
+    if gr.max_agents == 16 {
+        gr.streak = next_streak(gr.rows, accepted, gr.streak)
+        gr.set_rows(if gr.streak >= 2 && pos + 16 <= gr.cap_p { 16u32 } else { 8u32 })?
+    }
+    let width = gr.rows
+    if !gr.draft || pos + width > gr.cap_p || accepted > 16 { fail GpuError { message: "invalid draft position" } }
+    let guesses: Vec<u32> = Vec.filled(width.to_u64()-1, 0u32)
     gr.taps.draft_step(accepted, pos, anchor, mut guesses)?
     let inputs: Vec<u32> = [anchor]
-    for token in guesses { inputs.push(token) }
+    let parents: Vec<u64> = [0u64]
+    let positions: Vec<u32> = [pos]
+    let masks: Vec<u32> = [1u32]
+    for i in 0u64..guesses.len() {
+        let tag = (guesses[i] >> 24).to_u64()
+        if tag > i+1 { fail GpuError { message: "invalid draft parent" } }
+        let parent = if tag == 0 { i } else { tag-1 }
+        parents.push(parent)
+        if parent != i { gr.branching = true }
+        positions.push(positions[parent] + 1)
+        masks.push(masks[parent] | (1u32 << (i+1).to_u32()))
+        guesses[i] = guesses[i] & 0xFFFFFF
+        inputs.push(guesses[i])
+    }
     gr.put_prefill(inputs, pos)?
+    if gr.branching {
+        for mask in masks { positions.push(mask) }
+        gr.put_u32s(gr.pos, positions)?
+    }
     let e = gr.g.begin()?
-    gr.enc_prefill(e, 8, pos, 0, gr.layers.len())?
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), 8, 6656, gr.config.norm_eps)?
+    gr.enc_prefill(e, width, pos, 0, gr.layers.len(), false)?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), width, 6656, gr.config.norm_eps)?
     e.barrier()?
-    gr.mat(e, gr.output, gr.xn, gr.logits, 8, false)?
+    gr.mat(e, gr.output, gr.xn, gr.logits, width, false)?
     e.barrier()?
     // Positive scaling and tanh preserve the greedy order.
-    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), 8, gr.config.n_vocab)?
+    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), width, gr.config.n_vocab)?
     gr.finish(e)?
-    let raw: Vec<u8> = Vec.filled(32, 0u8)
+    let raw: Vec<u8> = Vec.filled(width.to_u64()*4, 0u8)
     gr.argmax.read(0, mut raw)?
-    let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..8]
-    let result = verified_tokens(guesses, actual)
+    let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..width.to_u64()]
+    let result: Vec<u32> = []
+    if gr.branching {
+        gr.branching = false
+        let path = verified_path(inputs, parents, actual)
+        // Parent-before-child storage means copying toward lower indices in
+        // path order never destroys a source needed by a later row.
+        for dst in 0u64..path.len() {
+            let src = path[dst]
+            result.push(actual[src])
+            if src == dst { continue }
+            gr.taps.copy_from(dst*133120, gr.taps, src*133120, 133120)?
+            for h in 0u64..104 {
+                let base = h*gr.cap_p.to_u64()+pos.to_u64()
+                gr.shared_k.copy_from((base+dst)*256, gr.shared_k, (base+src)*256, 256)?
+                gr.shared_v.copy_from((base+dst)*256, gr.shared_v, (base+src)*256, 256)?
+            }
+        }
+    } else { result = verified_tokens(guesses, actual) }
     gr.prefix_len += result.len().to_u32()
     result
 }
@@ -751,10 +808,10 @@ pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32>
 /// Include the target correction at the first mismatch, or its bonus token.
 priv fn verified_tokens(guesses: [u32], actual: [u32]) -> Vec<u32> {
     let result: Vec<u32> = []
-    for i in 0u64..8 {
+    for i in 0u64..actual.len() {
         let t = actual[i]
         result.push(t)
-        if i == 7 || t != guesses[i] { break }
+        if i == guesses.len() || t != guesses[i] { break }
     }
     result
 }
@@ -767,4 +824,35 @@ test "Glimmer commits only the verified prefix and the target correction" {
     assert partial.len() == 3 && partial[2] == 9
     let full = verified_tokens(guesses, [1u32, 2, 3, 4, 5, 6, 7, 8])
     assert full.len() == 8 && full[7] == 8
+}
+
+priv fn verified_path(inputs: [u32], parents: [u64], actual: [u32]) -> Vec<u64> {
+    let path: Vec<u64> = [0u64]
+    let cur = 0u64
+    for i in 1u64..inputs.len() {
+        if parents[i] == cur && inputs[i] == actual[cur] {
+            path.push(i)
+            cur = i
+        }
+    }
+    path
+}
+
+test "Glimmer verification follows matching children and ignores sibling predictions" {
+    let path = verified_path([9u32,1,2,3,4,5], [0u64,0,0,1,2,4], [2u32,3,4,9,7,8])
+    assert path == [0u64,2,4]
+}
+
+// A wide pass costs about 1.4 times an eight-row pass. Only widen when
+// the previous two blocks were fully accepted and shrink after a miss.
+priv fn next_streak(width: u32, accepted: u32, streak: u32) -> u32 {
+    if width == 16 { return if accepted >= 11 { 2u32 } else { 0u32 } }
+    if accepted == 8 { streak+1 } else { 0u32 }
+}
+
+test "adaptive verification resets on request boundaries and low acceptance" {
+    assert next_streak(8, 8, 1) == 2
+    assert next_streak(16, 13, 2) == 2
+    assert next_streak(16, 5, 2) == 0
+    assert next_streak(8, 0, 2) == 0
 }

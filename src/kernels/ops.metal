@@ -270,15 +270,19 @@ kernel void muse_attention(
     device const half4 *tv [[buffer(4)]], device const uint *lens [[buffer(5)]],
     device const float4 *gate [[buffer(6)]], device float4 *out [[buffer(7)]],
     constant AttnParams &a [[buffer(8)]], constant uint &window [[buffer(9)]],
+    device const uint *positions [[buffer(10)]], constant uint &tree [[buffer(11)]],
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint h = group.x, row = group.y, kv = h / 16;
     uint end = a.tail_cap ? a.prefix_len + lens[row] : a.pos0 + row + 1;
-    uint start = window && end > window ? end-window : 0;
+    uint logical = tree ? positions[row]+1 : end;
+    uint start = window && logical > window ? logical-window : 0;
+    uint mask = tree ? positions[tree+row] : 0;
     uint dst = (row*32+h)*32+lane;
     float4 query = q[dst]*a.scale;
     float4 acc = 0;
     float mx = -FLT_MAX, z = 0;
     for (uint j = start; j < end; ++j) {
+        if (tree && j>=a.pos0 && !(mask & (1u << (j-a.pos0)))) continue;
         bool shared = j < a.prefix_len;
         ulong i = shared ? (ulong(kv)*a.prefix_cap+j)*32+lane :
             ulong(row)*(a.agent_stride/4)+(ulong(kv)*a.tail_cap+j-a.prefix_len)*32+lane;
@@ -288,6 +292,55 @@ kernel void muse_attention(
         acc = acc*old + w*float4(shared ? pv[i] : tv[i]);
         z = z*old+w;
         mx = next;
+    }
+    out[dst] = acc / (z*(1.f + precise::exp(-gate[dst])));
+}
+
+// Verification reads only the shared KV cache.
+kernel void muse_verify(
+    device const float4 *q [[buffer(0)]], device const half4 *pk [[buffer(1)]],
+    device const half4 *pv [[buffer(2)]], device const half4 *tk [[buffer(3)]],
+    device const half4 *tv [[buffer(4)]], device const uint *lens [[buffer(5)]],
+    device const float4 *gate [[buffer(6)]], device float4 *out [[buffer(7)]],
+    constant AttnParams &a [[buffer(8)]], constant uint &window [[buffer(9)]],
+    device const uint *positions [[buffer(10)]], constant uint &tree [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint h = group.x, row = group.y, kv = h / 16;
+    uint end = a.tail_cap ? a.prefix_len + lens[row] : a.pos0 + row + 1;
+    uint logical = tree ? positions[row]+1 : end;
+    uint start = window && logical > window ? logical-window : 0;
+    uint mask = tree ? positions[tree+row] : 0;
+    uint dst = (row*32+h)*32+lane;
+    float4 query = q[dst]*a.scale;
+
+    // Four independent streaming softmax reductions per query. All keys
+    // through pos0 are shared. The pending rows follow the path mask.
+    threadgroup float4 sums[4][32];
+    threadgroup float2 stats[4];
+    float4 acc = 0;
+    float mx = -FLT_MAX, z = 0;
+    ulong base = ulong(kv)*a.prefix_cap*32+lane;
+    for (uint j = start+sg; j < end; j+=4) {
+        if (tree && j>=a.pos0 && !(mask & (1u << (j-a.pos0)))) continue;
+        ulong i = base+ulong(j)*32;
+        float score = simd_sum(dot(query, float4(pk[i])));
+        float next = max(mx,score);
+        float old = fast::exp(mx-next), w = fast::exp(score-next);
+        acc = acc*old + w*float4(pv[i]);
+        z = z*old+w;
+        mx = next;
+    }
+    sums[sg][lane] = acc;
+    if (lane==0) stats[sg] = float2(mx,z);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    float top=max(max(stats[0].x,stats[1].x),max(stats[2].x,stats[3].x));
+    acc=0;
+    z=0;
+    for(uint i=0;i<4;i++) {
+        float w=fast::exp(stats[i].x-top);
+        acc+=sums[i][lane]*w;
+        z+=stats[i].y*w;
     }
     out[dst] = acc / (z*(1.f + precise::exp(-gate[dst])));
 }

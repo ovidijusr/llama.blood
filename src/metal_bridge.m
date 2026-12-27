@@ -62,6 +62,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 2: return d.currentAllocatedSize;
         case 3: return [d supportsFamily:MTLGPUFamilyApple9];
         case 6: return muse_m5(d);
+        case 7: return getenv("BLOOD_ADAPTIVE") != NULL;
         case 5: return (uint64_t)getpagesize();
         default: return 0;
     }
@@ -175,8 +176,16 @@ int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, siz
         return 0;
     }
 }
+// Optional per-command timings. Never log prompts or token IDs.
+static _Thread_local uint64_t encode_start, commit_start;
+static _Thread_local unsigned dispatches;
+static _Thread_local bool profile;
+static uint64_t ticks(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     @autoreleasepool {
+        profile = getenv("BLOOD_PROFILE") != NULL;
+        if (profile) { encode_start = ticks(); dispatches = 0; }
         id<MTLCommandBuffer> cb = [BC_OBJ(id<MTLCommandQueue>, queue) commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!e) return bc_fail("no compute encoder");
@@ -205,6 +214,7 @@ int32_t bc_enc_threadgroup_mem(uint64_t enc, uint32_t index, uint64_t bytes) {
     return 0;
 }
 int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
+    if (profile) ++dispatches;
     [BC_OBJ(id<MTLComputeCommandEncoder>, enc) dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                                               threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
     return 0;
@@ -217,6 +227,7 @@ int32_t bc_cb_commit(uint64_t cb, uint64_t enc) {
     @autoreleasepool {
         id<MTLComputeCommandEncoder> e = (__bridge_transfer id<MTLComputeCommandEncoder>)(void *)(uintptr_t)enc;
         [e endEncoding];
+        if (profile) commit_start = ticks();
         [BC_OBJ(id<MTLCommandBuffer>, cb) commit];
         return 0;
     }
@@ -226,6 +237,8 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
         id<MTLCommandBuffer> c = (__bridge_transfer id<MTLCommandBuffer>)(void *)(uintptr_t)cb;
         [c waitUntilCompleted];
         *t0 = (uint64_t)(c.GPUStartTime * 1e9); *t1 = (uint64_t)(c.GPUEndTime * 1e9);
+        if (profile) fprintf(stderr, "blood_gpu %u %.4f %.4f %.4f\n", dispatches,
+                             (commit_start-encode_start)*1e-6, (*t1-*t0)*1e-6, (ticks()-commit_start)*1e-6);
         if (c.status != MTLCommandBufferStatusCompleted) return bc_fail_ns(c.error, "command buffer failed");
         return 0;
     }
@@ -234,6 +247,7 @@ void bc_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uin
 
 #include <dlfcn.h>
 // CLI only. Keep the optional library outside the regular Metal build.
+static int (*draft_wide)(const float *, unsigned, unsigned, unsigned, unsigned *);
 static int (*draft_step)(const float *, unsigned, unsigned, unsigned, unsigned *);
 int32_t bc_draft_open(const uint8_t *lib, size_t nl, const uint8_t *model, size_t nm,
                       const uint8_t *draft, size_t nd, uint32_t cap) {
@@ -245,13 +259,18 @@ int32_t bc_draft_open(const uint8_t *lib, size_t nl, const uint8_t *model, size_
     if (!handle) return bc_fail(dlerror());
     int (*start)(const char*,const char*,unsigned) = dlsym(handle,"muse_open");
     draft_step = dlsym(handle,"muse_step");
+    draft_wide = dlsym(handle,"muse_step16");
+    if (getenv("BLOOD_ADAPTIVE") && !draft_wide) return bc_fail("rebuild the DFlash plugin for adaptive width");
     if (!start || !draft_step || start(m,d,cap)) return bc_fail("cannot initialize DFlash-2 module");
     return 0;
 }
 int32_t bc_draft_step(uint64_t buf, uint32_t n, uint32_t pos, uint32_t anchor, uint32_t *out, size_t count) {
     id<MTLBuffer> b = BC_OBJ(id<MTLBuffer>,buf);
-    if (!draft_step || (count && count!=7) || (size_t)n*33280*4>b.length)
+    if (!draft_step || (count && count!=7 && (count!=15 || !draft_wide)) || (size_t)n*33280*4>b.length)
         return bc_fail("invalid DFlash-2 batch");
-    if (draft_step(b.contents,n,pos,anchor,count ? out : NULL)) return bc_fail("DFlash-2 inference failed");
+    uint64_t start = ticks();
+    if ((count==15 ? draft_wide : draft_step)(b.contents,n,pos,anchor,count ? out : NULL)) return bc_fail("DFlash-2 inference failed");
+    if (getenv("BLOOD_PROFILE")) fprintf(stderr, "blood_draft %u %u %zu %.4f\n",
+                                         n, pos, count, (ticks()-start)*1e-6);
     return 0;
 }

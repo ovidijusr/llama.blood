@@ -32,7 +32,7 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 
 The optional plugin uses libllama for the DFlash-2 model and access to shared
 target embeddings and output weights. It keeps unused target blocks off Metal.
-Blood collects residuals at layers 2, 14, 26, 38 and 50 and verifies seven
+Blood collects residuals at layers 2, 14, 26, 38 and 50 and by default verifies seven
 proposals plus an anchor in one causal batch. It commits matching guesses and
 the first target correction, or one bonus token if every guess matches.
 Different reduction orders can change a close greedy decision. The smoke test
@@ -57,36 +57,72 @@ or cancellation. The worker reserves 131072 tokens plus verification space.
 The full context allocation has been tested. Retrieval has been checked at
 roughly 5000 tokens.
 
-## Iteration
+## Optimized M5 profile
 
-Run the small smoke test before a full evaluation. Run GPU timings serially.
-For prompt experiments on an M5 with macOS 26+ and a matching SDK, set
-`BLOOD_M5_PROMPT=1` before launch to try the Metal 4 tensor kernels with half
-operands and float accumulation. For isolated verifier timings run
+Rebuild the plugin alongside the executable. Use the same environment for
+the CLI and the worker. Unset the flags to use plain chain verification.
 
 ```sh
-clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/sweep.m -o build/sweep
-build/sweep
+export BLOOD_M5_PROMPT=1 BLOOD_TREE=1 BLOOD_ADAPTIVE=1
+python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
 ```
 
-Columns are weight format, SIMD groups per workgroup, input width, output
-width and median microseconds per dispatch. Synthetic weights measure timing only.
+* `BLOOD_M5_PROMPT` enables Metal 4 tensor operations on Apple family 10
+  using a macOS 26+ SDK. Each tile reads float activations directly, unpacks
+  Q6_K or Q8_0 into half weights and accumulates in float. The last layer
+  stops after the KV write during prefill. The cache is rebuilt when
+  crossing the 256-token prompt boundary.
+* A positive `BLOOD_TREE` gives the selector temperature for ranking proposed
+  paths. A value of 1 uses the selector scores without rescaling. The
+  target always decodes greedily. Each row attends to its ancestors and
+  itself, with RoPE positions assigned by depth. The worker compacts only
+  the verified path in the KV cache and residual taps.
+* `BLOOD_ADAPTIVE` enables 16-row verification after two full eight-row
+  passes. The worker switches back when a wide pass commits fewer than 11
+  rows. A new request starts at eight rows. The larger batch requires the
+  updated plugin. Fixed 16-row verification was slower on ordinary prose.
 
-## M5 Max results
+## Iteration and profiling
 
-On a 64 GB M5 Max with 131072 context, greedy text and seven DFlash-2 proposals,
-the final build with `BLOOD_M5_PROMPT=1` passed 17/17 general checks and 518/520
-coding checks across 13 tasks. The private b13725 control passed the same
-individual checks. All three repository tasks passed 40/40 each. No prompts,
-answers or hidden tests from that suite are included here.
+Run GPU tests serially. The matrix check needs no model weights. It checks
+both packed formats against a scalar CPU reference on six row counts,
+including partial tiles. The synthetic timing sweep prints format, SIMD
+groups, input width, output width and median microseconds per dispatch.
 
-The warm median across three repeated 192-token requests was 39.21 tokens/s
-with 77 ms to first output. The control reached 42.05 tokens/s with 180 ms to
-first output. General and coding wall times were 69.49 s and 253.54 s versus
-51.63 s and 198.64 s for the control. This build remains experimental.
+```sh
+clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/check_prompt.m -o build/check_prompt
+build/check_prompt
+clang -O3 -fobjc-arc -framework Metal -framework Foundation tools/glimmer/sweep.m -o build/sweep
+build/sweep
+BLOOD_PROFILE=1 ./blood_cpp generate "$MODEL" --prompt 'Explain how a telescope works.' -n 192 \
+  --dflash "$DRAFT" --draft-module "$PWD/build/draft.dylib" --json 2>build/profile.log
+python3 tools/glimmer/timings.py build/profile.log
+```
 
-Tensor operations apply to Q6_K and Q8_0 prefill batches of at least 256
-tokens. Smaller batches use the original float path. Reusing the faster
-half-input path on short prompts lost 40 coding checks in the full sequence
-even when an isolated reproduction passed. The worker discards cached prefixes
-when crossing the 256-token boundary. Always retest a mixed workload.
+The timing report uses the next accepted count to measure the previous
+pass. It omits terminal passes. Context buckets are under 256, 256–1024
+and above 1024 tokens. GPU time comes from Metal command-buffer timestamps.
+Queue and synchronization time is elapsed host wait minus GPU execution.
+Encoding excludes the draft, cache compaction, tokenization and HTTP work.
+Run the complete score suite after changes to precision, caching or batching.
+
+## Local benchmark, 27 December 2026
+
+Apple M5 Max, 64 GB, Metal, same UD-Q6_K_XL target and Q4_K_M DFlash-2
+draft, greedy decoding and 131072 tokens allocated. Warm speed and first
+output are medians of three 192-token runs. Suite times are from one full
+run per configuration and exclude model loading. The original Blood row
+is from the earlier baseline. The last two runs used the same test order.
+
+| Engine | Warm tokens/s | First output | General | Coding | Coding tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original Blood | 39.21 | 77 ms | 69.486 s | 253.535 s | 48.81 |
+| llama.cpp b13725 | 43.62 | 175 ms | 50.115 s | 199.559 s | 62.32 |
+| Blood with all three M5 flags | 44.79 | 75 ms | 50.074 s | 186.954 s | 66.55 |
+
+All runs scored 17/17 general and 518/520 across 13 coding tasks.
+The optimized run retained every previously passing case. General time
+was effectively tied. On the 4978-token retrieval prompt, first output
+took 8.572 s in optimized Blood and 6.893 s in llama.cpp. Longer contexts
+remain unverified. These are local workload results. The private suites
+are separate from the public smoke and matrix checks.

@@ -1,6 +1,7 @@
 // Optional b13725 drafter. No target decode is performed by libllama.
 // Loaded on demand by speculative generation and the resident worker.
 #include <llama.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,8 +67,47 @@ int muse_open(const char *target_path, const char *draft_path,
   return batch ? 0 : -6;
 }
 
-int muse_step(const float *features, unsigned n, unsigned pos, unsigned anchor,
-              unsigned *out) {
+// Best-first traversal maximizes the estimated number of accepted rows.
+// Token IDs occupy 24 bits. The high byte holds parent + 1 (zero = chain).
+static int propose_tree(const float *lattice, unsigned *out, float temperature,
+                        int width) {
+  struct node {
+    float probability;
+    int depth, index;
+  } nodes[16] = {{1, 0, 0}};
+  float frontier[16][16] = {0};
+  for (int i = 0; i < width - 1; i++) {
+    const struct node u = nodes[i];
+    const float *scores = lattice + (u.depth + 1) * 6656 + 16 + 16 * u.index;
+    float hi = scores[0], sum = 0;
+    for (int j = 1; j < 16; j++)
+      hi = fmaxf(hi, scores[j]);
+    for (int j = 0; j < 16; j++)
+      sum += frontier[i][j] = expf((scores[j] - hi) / temperature);
+    for (int j = 0; j < 16; j++)
+      frontier[i][j] *= u.probability / sum;
+    float best = -1;
+    int parent = 0, choice = 0;
+    for (int k = 0; k <= i; k++)
+      for (int j = 0; j < 16; j++)
+        if (frontier[k][j] > best) {
+          best = frontier[k][j];
+          parent = k;
+          choice = j;
+        }
+    frontier[parent][choice] = -1;
+    int depth = nodes[parent].depth + 1;
+    nodes[i + 1] = (struct node){best, depth, choice};
+    float id = lattice[depth * 6656 + choice];
+    if (!(id >= 0 && id < 202048) || best < 0)
+      return -8;
+    out[i] = (unsigned)id | ((unsigned)(parent + 1) << 24);
+  }
+  return 0;
+}
+
+static int step(unsigned width, const float *features, unsigned n, unsigned pos,
+                unsigned anchor, unsigned *out) {
   if (!draft || !batch || n > 512 || pos < n)
     return -1;
   if (pos == n)
@@ -92,7 +132,7 @@ int muse_step(const float *features, unsigned n, unsigned pos, unsigned anchor,
   if (!out)
     return 0;
   llama_batch_ext_clear(batch);
-  for (unsigned i = 0; i < 8; ++i) {
+  for (unsigned i = 0; i < width; ++i) {
     llama_pos p = pos + i;
     int idx = llama_batch_ext_add_token(batch, 0, i ? 201818 : anchor);
     if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &p) ||
@@ -104,8 +144,11 @@ int muse_step(const float *features, unsigned n, unsigned pos, unsigned anchor,
   const float *lattice = llama_get_embeddings_nextn(draft);
   if (!lattice)
     return -7;
+  const char *tree = getenv("BLOOD_TREE");
+  if (tree && atof(tree) > 0)
+    return propose_tree(lattice, out, (float)atof(tree), width);
   int prev = 0;
-  for (unsigned i = 1; i < 8; i++) {
+  for (unsigned i = 1; i < width; i++) {
     const float *row = lattice + i * 6656, *scores = row + 16 + 16 * prev;
     prev = 0;
     for (int j = 1; j < 16; j++)
@@ -116,4 +159,13 @@ int muse_step(const float *features, unsigned n, unsigned pos, unsigned anchor,
     out[i - 1] = (unsigned)row[prev];
   }
   return 0;
+}
+
+int muse_step(const float *features, unsigned n, unsigned pos, unsigned anchor,
+              unsigned *out) {
+  return step(8, features, n, pos, anchor, out);
+}
+int muse_step16(const float *features, unsigned n, unsigned pos,
+                unsigned anchor, unsigned *out) {
+  return step(16, features, n, pos, anchor, out);
 }

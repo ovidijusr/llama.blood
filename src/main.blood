@@ -190,9 +190,10 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         fail GpuError { message: "DFlash requires Glimmer, --dflash GGUF, --draft-module ABSOLUTE_PATH and greedy decoding with EOS" }
     }
     let gr = if draft {
-        let cap = np.to_u32() + n + 8
+        let width = if g.info(7) != 0 { 16u32 } else { 8u32 }
+        let cap = np.to_u32() + n + width
         draft_open(a.module, a.model, a.draft, cap)?
-        let target = Graph.open(g, m, cap, 1, 8)?
+        let target = Graph.open(g, m, cap, 1, width)?
         target.enable_draft()?
         target
     } else { Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)? }
@@ -417,9 +418,10 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
     let g = Gpu.open()?
     let m = Model.open(g, args[1])?
     if !m.config.glimmer { fail GpuError { message: "expected Glimmer" } }
-    let cap = 131080u32
+    let width = if g.info(7) != 0 { 16u32 } else { 8u32 }
+    let cap = 131072u32 + width
     draft_open(args[3], args[1], args[2], cap)?
-    let gr = Graph.open(g, m, cap, 1, 8)?
+    let gr = Graph.open(g, m, cap, 1, width)?
     gr.enable_draft()?
     let last: Vec<u32> = []
     out("ready\n")?
@@ -448,8 +450,9 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         let keep: u64 = 0
         while keep < last.len() && keep+1 < count && last[keep] == ids[keep] { keep += 1 }
         // Draft cache uses a sliding window, so rebuild after long divergent tails.
-        // Do not splice a partial prefix across the two prefill precisions.
+        // Rebuild at the short/long boundary to avoid mixing differently tiled prefixes.
         if gr.prefix_len > 2048 || (last.len() >= 256) != (count-1 >= 256) { keep = 0 }
+        if width == 16 { gr.set_rows(8)? }
         gr.truncate(keep.to_u32())?
         let start = std.perf.now_ns()
         gr.prefill(ids[keep..count-1])?
