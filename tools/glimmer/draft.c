@@ -58,6 +58,8 @@ int muse_open(const char *target_path, const char *draft_path,
   if (!cp.ctx_other)
     return -4;
   cp.n_ctx = capacity < 4096 ? 4096 : capacity;
+  // Long prompt reuse can rewind beyond the active sliding window.
+  cp.swa_full = getenv("BLOOD_LONG_PREFIX") != NULL;
   draft = llama_init_from_model(m, cp);
   if (!draft)
     return -5;

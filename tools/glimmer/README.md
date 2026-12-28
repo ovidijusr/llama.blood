@@ -231,3 +231,13 @@ grader returned 17/17 general and 520/520 coding across 13 tasks, with
 one attempt each. Coding took 388.856 s, about 2.25 times the low-effort
 coding time. This run is excluded from the speed comparison. The raw
 worker takes rendered tokens, so the chat client sets reasoning effort.
+
+### Long conversations
+
+Set `BLOOD_LONG_PREFIX=1` for repeated long text prompts. Rebuild the
+draft module and worker together. The draft context retains full sliding
+window storage for rewinds. Above 2048 tokens the worker reuses only
+matching complete 512-token prefill chunks and recomputes the tail.
+Unset the flag to reproduce the earlier benchmark configuration.
+With the flag set, check.py compares a changed suffix and a repeated
+long prompt against fresh generation after a reset.

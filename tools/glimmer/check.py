@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import struct
 import subprocess
 from pathlib import Path
@@ -97,6 +98,18 @@ def main():
         p.stdin.flush()
         if p.stdout.readline() != b"reset\n" or run(ids, 24, 0, [expected[0]]):
             raise RuntimeError("Cache reset or stop token failed")
+        if os.getenv("BLOOD_LONG_PREFIX"):
+            reset()
+            prefix = [ids[0], *(ids[1:] * 1200)[:3100]]
+            left = prefix + expected[:8]
+            right = prefix + ids[1:]
+            first = run(left, 12, 0)
+            changed = run(right, 12, 3072)
+            if run(left, 12, 3072) != first:
+                raise RuntimeError("Long replay diverged")
+            reset()
+            if run(right, 12, 0) != changed:
+                raise RuntimeError("Long divergent suffix differs from cold prefill")
         p.stdin.close()
         if p.wait(timeout=30):
             raise RuntimeError("Worker teardown failed")

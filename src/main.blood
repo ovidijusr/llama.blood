@@ -457,7 +457,14 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         while keep < last.len() && keep+1 < count && last[keep] == ids[keep] { keep += 1 }
         // Draft cache uses a sliding window, so rebuild after long divergent tails.
         // Rebuild at the short/long boundary to avoid mixing differently tiled prefixes.
-        if gr.prefix_len > 2048 || (last.len() >= 256) != (count-1 >= 256) { keep = 0 }
+        if (last.len() >= 256) != (count-1 >= 256) { keep = 0 }
+        if gr.prefix_len > 2048 || count > 2048 {
+            if g.info(8) != 0 {
+                // With full draft storage replay only entire prefill tiles.
+                // Recompute the partial tile in the new request's layout.
+                keep -= keep % PREFILL_CHUNK.to_u64()
+            } else if gr.prefix_len > 2048 { keep = 0 }
+        }
         // Align long prompt tiles so every full query group can use the SIMD store.
         if count-1-keep >= 256 { keep -= keep % 8 }
         if width == 16 { gr.set_rows(8)? }

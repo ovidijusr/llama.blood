@@ -62,6 +62,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 2: return d.currentAllocatedSize;
         case 3: return [d supportsFamily:MTLGPUFamilyApple9];
         case 6: return muse_m5(d);
+        case 8: return getenv("BLOOD_LONG_PREFIX") != NULL;
         case 7: return getenv("BLOOD_ADAPTIVE") != NULL;
         case 5: return (uint64_t)getpagesize();
         default: return 0;
