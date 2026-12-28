@@ -213,7 +213,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         let t: u32 = 0
         if draft {
             if used == pending.len() {
-                pending = gr.verify_draft(cur, used.to_u32())?
+                pending = gr.verify_draft(cur, used.to_u32(), 0.0f32)?
                 used = 0
                 rounds += 1
             }
@@ -410,12 +410,29 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
     }
 }
 
+/// Keep the opening and the last part of the output budget exact. Decide at
+/// verification boundaries so a committed block always follows one policy.
+priv fn draft_margin(sent: u32, limit: u32, margin: f32) -> f32 {
+    if sent >= 128 && limit - sent >= 128 + 16 { margin } else { 0.0f32 }
+}
+
+test "short responses, opening and final blocks use exact verification" {
+    assert draft_margin(127, 4096, 0.15f32) == 0.0f32
+    assert draft_margin(128, 4096, 0.15f32) == 0.15f32
+    assert draft_margin(128, 256, 0.15f32) == 0.0f32
+    assert draft_margin(128, 272, 0.15f32) == 0.15f32
+    assert draft_margin(129, 272, 0.15f32) == 0.0f32
+    assert draft_margin(500, 4096, 0.0f32) == 0.0f32
+}
+
 /// Little-endian [limit | stop_count << 17, count, ids..., stops...].
 /// Two zero words reset the cache. A single caller waits for the
 /// terminal JSON line before sending another prompt. No generated text is parsed.
 priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
-    if args.len() != 4 && args.len() != 5 { fail GpuError { message: "muse-worker MODEL DRAFT MODULE [CONTEXT]" } }
-    let context = if args.len() == 5 { flag_u32("context", args[4])? } else { 131072u32 }
+    if args.len() < 4 || args.len() > 6 { fail GpuError { message: "muse-worker MODEL DRAFT MODULE [CONTEXT [MARGIN]]" } }
+    let margin = if args.len() == 6 { flag_f32("margin", args[5])? } else { 0.0f32 }
+    if margin < 0.0f32 || margin > 1.0f32 { fail GpuError { message: "margin must be 0..1" } }
+    let context = if args.len() >= 5 { flag_u32("context", args[4])? } else { 131072u32 }
     if context < 2048 || context > 131072 { fail GpuError { message: "context must be 2048..131072" } }
     let g = Gpu.open()?
     let m = Model.open(g, args[1])?
@@ -452,6 +469,9 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         }
         let ids: Vec<u32> = [std.bytes.load_u32_le(data.view_of(), 8 + 4*i) for i in 0u64..count]
         let stops: Vec<u32> = [std.bytes.load_u32_le(data.view_of(), 8 + 4*(count+i)) for i in 0u64..n_stop]
+        // Preserve arbitrary single-token stops as well as model control IDs.
+        let request_margin = margin
+        for stop in stops { if stop < 200000 { request_margin = 0.0f32; break } }
         for id in ids { if id >= m.config.n_vocab { fail GpuError { message: "invalid token ID" } } }
         let keep: u64 = 0
         while keep < last.len() && keep+1 < count && last[keep] == ids[keep] { keep += 1 }
@@ -490,7 +510,7 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         let sent = 0u32
         let stopped = false
         while sent < limit && !stopped {
-            let block = gr.verify_draft(cur, used)?
+            let block = gr.verify_draft(cur, used, draft_margin(sent, limit, request_margin))?
             used = block.len().to_u32()
             let emit: Vec<u32> = []
             for t in block {

@@ -764,8 +764,60 @@ pub fn Graph.restore_prompt(mut gr: Graph, kv: Buf, features: Buf, saved: u32, m
     features.draft_step(matched, matched, 0, mut empty)?
 }
 
+/// Follow exact matches first. On a miss, consider only children of this
+/// parent. Glimmer reserves IDs from 200000 for control tokens. Row logits
+/// precede both the model scale (checked by the loader) and tanh softcap.
+priv fn prefer_close_draft(logits: Buf, vocab: u64, inputs: [u32], parents: [u64], mut actual: [u32], margin: f32) needs { GpuSys } fails { GpuError } {
+    let row = 0u64
+    let scratch: Vec<u8> = Vec.filled(4, 0u8)
+    while row+1 < inputs.len() {
+        let best = actual[row]
+        if best >= 200000 { break }
+        let next = 0u64
+        for i in row+1..inputs.len() {
+            if parents[i] == row && inputs[i] == best { next = i; break }
+        }
+        if next == 0 {
+            let base = row * vocab
+            logits.read((base + best.to_u64()) * 4, mut scratch)?
+            let top = std.f32.from_bits(std.bytes.load_u32_le(scratch, 0))
+            let gap = margin
+            for i in row+1..inputs.len() {
+                if parents[i] != row || inputs[i] >= 200000 { continue }
+                logits.read((base + inputs[i].to_u64()) * 4, mut scratch)?
+                let score = std.f32.from_bits(std.bytes.load_u32_le(scratch, 0))
+                let diff = (top-score) * 0.19611613f32
+                if diff < gap { gap = diff; next = i }
+            }
+            if next == 0 { break }
+            actual[row] = inputs[next]
+        }
+        row = next
+    }
+}
+
+test "draft margin prefers exact siblings, then the closest child, without changing stops" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let logits = g.buffer(64)?
+        let bytes: Vec<u8> = []
+        let scores: Vec<f32> = [2.0f32, 1.5, 1.75, 0.0]
+        for x in scores { bytes.push_u32_le(x.to_bits()) }
+        logits.write(0, bytes)?
+        let actual: Vec<u32> = [0u32, 200001, 200001, 200001]
+        let parents: Vec<u64> = [0u64, 0, 0, 0]
+        prefer_close_draft(logits, 4, [3u32, 1, 2, 0], parents, mut actual, 0.15f32)?
+        assert actual[0] == 0
+        prefer_close_draft(logits, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.01f32)?
+        assert actual[0] == 0
+        prefer_close_draft(logits, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.15f32)?
+        assert actual[0] == 2 && actual[2] == 200001
+        logits.release()
+    }
+}
+
 /// Commit only the verified prefix. Unaccepted KV rows are overwritten next round.
-pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32, margin: f32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     let pos = gr.prefix_len
     if gr.max_agents == 16 {
         gr.streak = next_streak(gr.rows, accepted, gr.streak)
@@ -815,6 +867,7 @@ pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32) -> Vec<u32>
     let raw: Vec<u8> = Vec.filled(width.to_u64()*4, 0u8)
     gr.argmax.read(0, mut raw)?
     let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..width.to_u64()]
+    if margin > 0.0f32 { prefer_close_draft(gr.logits, gr.config.n_vocab.to_u64(), inputs, parents, mut actual, margin)? }
     let result: Vec<u32> = []
     if gr.branching {
         gr.branching = false

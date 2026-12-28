@@ -49,7 +49,7 @@ the done record before sending another. For example
 {"prompt":"The capital of France is","max_new_tokens":24,"temperature":0}
 ```
 
-This interface accepts greedy text and single-token stops. Supply rendered
+This interface defaults to greedy text and single-token stops. Supply rendered
 prompt segments without the initial BOS for chat. The caller owns the Muse
 chat template and tool parsing. The raw CLI chat templates do not cover Muse.
 There is one shared prefix cache per worker, no named sessions, image input
@@ -98,7 +98,7 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   paths. The recommended 0.9 slightly favors higher-scoring branches.
   At 1 the selector logits are unchanged. After normalization each
   additional edge discounts the estimated path probability by 6%.
-  The target always decodes greedily. Each row attends to its ancestors and
+  By default the target decodes greedily. Each row attends to its ancestors and
   itself, with RoPE positions assigned by depth. The worker compacts only
   the verified path in the KV cache and residual taps.
 * `BLOOD_ADAPTIVE` enables 16-row verification after two full eight-row
@@ -107,6 +107,24 @@ python3 tools/glimmer/check.py "$MODEL" "$DRAFT"
   rows, the verifier uses its eight-row prefix. The worker also switches
   back when a wide pass commits fewer than 11 rows. A new request starts at eight rows. The larger batch requires the
   updated plugin. Fixed 16-row verification was slower on ordinary prose.
+
+### Optional approximate verification
+
+For the resident Glimmer worker, set `BLOOD_DRAFT_MARGIN=0.15` or pass
+`--draft-margin 0.15` to try approximate decoding. The default is zero
+(exact verification). The allowed range is 0 through 1. The standalone
+`generate` command remains greedy when run with DFlash.
+
+When no child matches the target's top token, the worker can accept the
+highest-scoring proposed child if its scaled logit is less than the margin
+below the winner, before softcapping. It checks only the selected path.
+This can change the answer even at temperature zero. It can also increase
+the answer length, so measure total time as well as tokens per second.
+
+Verification stays exact for the first 128 output tokens and the last
+128 tokens of the requested budget, rounded out to full verification
+blocks. The worker preserves model control tokens and uses exact verification
+throughout requests that specify ordinary vocabulary IDs as stops.
 
 ## Iteration and profiling
 

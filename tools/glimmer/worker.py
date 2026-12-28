@@ -55,7 +55,13 @@ def main():
     parser.add_argument(
         "--context", type=int, default=os.getenv("BLOOD_CONTEXT", "131072")
     )
+    parser.add_argument(
+        "--draft-margin", type=float, default=os.getenv("BLOOD_DRAFT_MARGIN", "0"),
+        help="allow approximate draft verification in scaled logits (default 0, exact)",
+    )
     args = parser.parse_args()
+    if not 0 <= args.draft_margin <= 1:
+        parser.error("--draft-margin must be between 0 and 1")
     if not 2048 <= args.context <= 131072:
         parser.error("--context must be between 2048 and 131072")
     tok = Tokenizer.from_file(args.tokenizer)
@@ -67,6 +73,7 @@ def main():
         args.model.with_name("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
         root / "build/draft.dylib",
         str(args.context),
+        str(args.draft_margin),
     ]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         if p.stdout.readline() != b"ready\n":
