@@ -385,6 +385,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
         try {
             match command {
                 "muse-worker" => muse_worker(args)?
+                "muse-pool" => muse_pool(args)?
                 "selfcheck" => selfcheck()?
                 "info" => {
                     if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
@@ -525,5 +526,99 @@ priv fn muse_worker(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErro
         let t2 = std.perf.now_ns()
         last = ids[0..count-1].to_vec()
         out("{\"done\":true,\"reused_prompt_tokens\":$keep,\"prefill_ms\":${ms(t1-start)},\"decode_ms\":${ms(t2-t1)},\"stopped\":$stopped}\n")?
+    }
+}
+
+/// Synchronous little-endian frames. A prefill writes one lane. A decode
+/// frame advances one or two distinct lanes and replies in request order.
+priv fn muse_pool(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    if args.len() != 7 { fail GpuError { message: "muse-pool MODEL DRAFT MODULE CONTEXT MARGIN SLOTS" } }
+    let context = flag_u32("context", args[4])?
+    let margin = flag_f32("margin", args[5])?
+    let slots = flag_u32("slots", args[6])?
+    if slots < 2 || slots > 4 || context < 2048 || context > 131072 || context*slots > 262144 ||
+       margin < 0.0f32 || margin > 1.0f32 { fail GpuError { message: "invalid pool configuration" } }
+    let g = Gpu.open()?
+    if g.info(8) == 0 { fail GpuError { message: "pool requires BLOOD_LONG_PREFIX" } }
+    let m = Model.open(g, args[1])?
+    if !m.config.glimmer { fail GpuError { message: "expected Glimmer" } }
+    let cap = context+16
+    draft_open(args[3], args[1], args[2], cap)?
+    let gr = Graph.open(g, m, cap*slots, 1, 16)?
+    gr.enable_draft()?
+    let lanes: Vec<MuseLane> = []
+    for i in 0u32..slots {
+        draft_select(i)?
+        lanes.push(MuseLane { slot: i, base: cap*i, len: 0, width: 8, streak: 0,
+            features: g.buffer(16*133120)?, anchor: 0, used: 0, margin: 0.0f32 })
+    }
+    out("ready\n")?
+    loop {
+        let data = std.bytes.Bytes.new()
+        while data.len() < 16 {
+            if (std.sys.Stdio.read_in(mut data) ?? 0) == 0 { return }
+        }
+        let op = std.bytes.load_u32_le(data.view_of(), 0)
+        let slot = std.bytes.load_u32_le(data.view_of(), 4).to_u64()
+        let keep = std.bytes.load_u32_le(data.view_of(), 8)
+        let count = std.bytes.load_u32_le(data.view_of(), 12)
+        if slot >= lanes.len() || count > context { fail GpuError { message: "invalid lane frame" } }
+        // Opcodes 3..6 identify a follower for this exact prompt tile.
+        if op == 0 || (op >= 3 && op < 3+slots) {
+            if keep > lanes[slot].len || keep+count >= context { fail GpuError { message: "invalid lane prefix" } }
+            while data.len() < 16 + count.to_u64()*4 {
+                if (std.sys.Stdio.read_in(mut data) ?? 0) == 0 { fail GpuError { message: "short prefill" } }
+            }
+            let ids: Vec<u32> = [std.bytes.load_u32_le(data.view_of(), 16+i*4) for i in 0u64..count.to_u64()]
+            lanes[slot].len = keep
+            lanes[slot].used = 0
+            lanes[slot].streak = 0
+            gr.load_lane(lanes[slot])?
+            gr.prefill(ids)?
+            lanes[slot].len = gr.prefix_len
+            if op >= 3 {
+                let follower = (op-3).to_u64()
+                if count != PREFILL_CHUNK || keep % PREFILL_CHUNK != 0 { fail GpuError { message: "unaligned tile" } }
+                gr.clone_tile(lanes[follower])?
+                lanes[follower].len = gr.prefix_len
+                lanes[follower].used = 0
+                lanes[follower].streak = 0
+            }
+            out("ok\n")?
+            continue
+        }
+        if op > 2 { fail GpuError { message: "invalid batch size" } }
+        let selected: Vec<MuseLane> = []
+        while data.len() < 16*op.to_u64() {
+            if (std.sys.Stdio.read_in(mut data) ?? 0) == 0 { fail GpuError { message: "short batch" } }
+        }
+        for i in 0u64..op.to_u64() {
+            let id = std.bytes.load_u32_le(data.view_of(), i*16+4).to_u64()
+            let anchor = std.bytes.load_u32_le(data.view_of(), i*16+8)
+            let relax = std.bytes.load_u32_le(data.view_of(), i*16+12)
+            if id >= lanes.len() || lanes[id].len >= context || anchor >= m.config.n_vocab || (i > 0 && id == slot) {
+                fail GpuError { message: "invalid lane step" }
+            }
+            lanes[id].anchor = anchor
+            lanes[id].margin = if relax == 1 { margin } else { 0.0f32 }
+            selected.push(lanes[id].clone())
+        }
+        let packed = op == 2 && selected[0].narrow() && selected[1].narrow()
+        let blocks: Vec<Vec<u32>> = []
+        if packed { blocks = gr.run_pair(mut selected)? }
+        else {
+            for i in 0u64..selected.len() {
+                let lane = selected[i].clone()
+                blocks.push(gr.run_lane(mut lane)?)
+                selected[i] = lane
+            }
+        }
+        let lines: Vec<str> = []
+        for i in 0u64..selected.len() {
+            lanes[selected[i].slot.to_u64()] = selected[i].clone()
+            lines.push(json_ids(blocks[i]))
+        }
+        if op == 1 { out("[0,${lines[0]}]\n")? }
+        else { out("[${if packed { 1u32 } else { 0u32 }},${lines[0]},${lines[1]}]\n")? }
     }
 }

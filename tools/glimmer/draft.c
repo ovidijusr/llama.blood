@@ -10,11 +10,33 @@ static struct llama_batch_ext *batch;
 
 static struct llama_model *m, *t;
 static struct llama_context *target;
+// A single native scheduler owns these contexts. Only the KV state and
+// temporary batch are private. All lanes reference the same model tensors.
+static struct llama_context *contexts[4];
+static struct llama_batch_ext *batches[4];
+static struct llama_context_params draft_params;
+
+int muse_select(unsigned slot) {
+  if (slot >= 4 || !m || !target)
+    return -1;
+  if (!contexts[slot]) {
+    contexts[slot] = llama_init_from_model(m, draft_params);
+    if (!contexts[slot])
+      return -2;
+    llama_set_embeddings_nextn(contexts[slot], true, false);
+    llama_set_causal_attn(contexts[slot], false);
+    batches[slot] = llama_batch_ext_init(contexts[slot]);
+  }
+  draft = contexts[slot];
+  batch = batches[slot];
+  return batch ? 0 : -3;
+}
+
 static void cleanup(void) {
-  if (batch)
-    llama_batch_ext_free(batch);
-  if (draft)
-    llama_free(draft);
+  for (int i = 0; i < 4; i++) {
+    if (batches[i]) llama_batch_ext_free(batches[i]);
+    if (contexts[i]) llama_free(contexts[i]);
+  }
   if (target)
     llama_free(target);
   if (m)
@@ -60,13 +82,8 @@ int muse_open(const char *target_path, const char *draft_path,
   cp.n_ctx = capacity < 4096 ? 4096 : capacity;
   // Long prompt reuse can rewind beyond the active sliding window.
   cp.swa_full = getenv("BLOOD_LONG_PREFIX") != NULL;
-  draft = llama_init_from_model(m, cp);
-  if (!draft)
-    return -5;
-  llama_set_embeddings_nextn(draft, true, false);
-  llama_set_causal_attn(draft, false);
-  batch = llama_batch_ext_init(draft);
-  return batch ? 0 : -6;
+  draft_params = cp;
+  return muse_select(0);
 }
 
 // Best-first traversal maximizes the estimated number of accepted rows.

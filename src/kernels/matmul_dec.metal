@@ -511,8 +511,8 @@ kernel void mul_mm_dec_r1(
 }
 
 // 16-row single-pass decode (MM_OUT=32, 4 output tiles/TG, S=8 -> 256 threads, 16 KB part SMEM).
-template <typename Q>
-[[max_total_threads_per_threadgroup(8 * 32)]]
+template <typename Q, uint S = 8>
+[[max_total_threads_per_threadgroup(S * 32)]]
 kernel void mul_mm_dec_r16(
     const device uchar *w [[buffer(0)]],
     const device float *x [[buffer(1)]],
@@ -523,7 +523,6 @@ kernel void mul_mm_dec_r16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr uint S = 8;
     threadgroup union {
         half order[64];
         float2 part[S][2][4][32];
@@ -547,13 +546,15 @@ kernel void mul_mm_dec_r16(
         smem.part[sg][1][f][lane] = acc1[f];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // All 8 simdgroups reduce the 2 x 4 = 8 output tiles!
-    const uint b = sg / 4, f = sg & 3;
-    float2 sum = 0.0f;
-    for (uint s = 0; s < S; s++) sum += smem.part[s][b][f][lane];
-    device float *out = y + ulong(8 * b + 2 * pos.y) * p.n_out + tg * 32 + f * 8 + pos.x;
-    out[0] = sum.x;
-    out[p.n_out] = sum.y;
+    // Four groups match the M5 eight-row expansion's reduction order.
+    for (uint tile = sg; tile < 8; tile += S) {
+        const uint b = tile / 4, f = tile & 3;
+        float2 sum = 0.0f;
+        for (uint s = 0; s < S; s++) sum += smem.part[s][b][f][lane];
+        device float *out = y + ulong(8 * b + 2 * pos.y) * p.n_out + tg * 32 + f * 8 + pos.x;
+        out[0] = sum.x;
+        out[p.n_out] = sum.y;
+    }
 }
 
 #define MM_DEC(NAME, Q)                                                                         \
@@ -579,5 +580,9 @@ MM_DEC("bf16", MmFloat<float>)
 // M5 Glimmer expansion projections have enough output parallelism
 // to reduce four partial sums per tile instead of eight.
 template [[host_name("muse_q6_expand")]] kernel void mul_mm_dec_r8<MmQ6, 4>(
+    const device uchar *, const device float *, device float *, constant MmParams &,
+    uint, uint, uint, uint);
+
+template [[host_name("muse_q6_pair_expand")]] kernel void mul_mm_dec_r16<MmQ6, 4>(
     const device uchar *, const device float *, device float *, constant MmParams &,
     uint, uint, uint, uint);

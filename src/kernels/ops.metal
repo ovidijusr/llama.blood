@@ -306,10 +306,15 @@ kernel void muse_verify(
     device const uint *positions [[buffer(10)]], constant uint &tree [[buffer(11)]],
     uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint h = group.x, row = group.y, kv = h / 16;
-    uint end = a.tail_cap ? a.prefix_len + lens[row] : a.pos0 + row + 1;
+    // Packed verification stores per-row prefix lengths and arena offsets
+    // after positions and path masks. Logical RoPE positions stay local.
+    bool packed = tree == 32;
+    uint prefix = packed ? positions[32+row] : a.pos0;
+    uint offset = packed ? positions[48+row] : 0;
+    uint end = packed ? prefix + row%8 + 1 : a.pos0 + row + 1;
     uint logical = tree ? positions[row]+1 : end;
     uint start = window && logical > window ? logical-window : 0;
-    uint mask = tree ? positions[tree+row] : 0;
+    uint mask = tree ? positions[(packed ? 16 : tree)+row] : 0;
     uint dst = (row*32+h)*32+lane;
     float4 query = q[dst]*a.scale;
 
@@ -319,11 +324,11 @@ kernel void muse_verify(
     threadgroup float2 stats[4];
     float4 acc = 0;
     float mx = -FLT_MAX, z = 0;
-    ulong base = ulong(kv)*a.prefix_cap*32+lane;
+    ulong base = (ulong(kv)*a.prefix_cap+offset)*32+lane;
     // Process four shared keys per lane before updating the running
     // maximum. Keep the masked candidate tail on the scalar path.
     uint j = start+sg;
-    for (; j+12 < a.pos0; j+=16) {
+    for (; j+12 < prefix; j+=16) {
         ulong i = base+ulong(j)*32;
         float4 scores;
         for (uint t=0;t<4;t++)
@@ -337,7 +342,7 @@ kernel void muse_verify(
         mx = next;
     }
     for (; j < end; j+=4) {
-        if (tree && j>=a.pos0 && !(mask & (1u << (j-a.pos0)))) continue;
+        if (tree && j>=prefix && !(mask & (1u << (j-prefix)))) continue;
         ulong i = base+ulong(j)*32;
         float score = simd_sum(dot(query, float4(pk[i])));
         float next = max(mx,score);

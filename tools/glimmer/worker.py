@@ -59,7 +59,10 @@ def main():
         "--draft-margin", type=float, default=os.getenv("BLOOD_DRAFT_MARGIN", "0"),
         help="allow approximate draft verification in scaled logits (default 0, exact)",
     )
+    parser.add_argument("--slots", type=int, choices=range(1, 5), default=os.getenv("BLOOD_SLOTS", "1"))
     args = parser.parse_args()
+    if args.context * args.slots > 262144:
+        parser.error("combined context exceeds 262144 tokens")
     if not 0 <= args.draft_margin <= 1:
         parser.error("--draft-margin must be between 0 and 1")
     if not 2048 <= args.context <= 131072:
@@ -75,9 +78,16 @@ def main():
         str(args.context),
         str(args.draft_margin),
     ]
+    if args.slots > 1:
+        cmd[1] = "muse-pool"
+        cmd.append(str(args.slots))
+        os.environ["BLOOD_LONG_PREFIX"] = "1"
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         if p.stdout.readline() != b"ready\n":
             raise RuntimeError("Blood startup failed")
+        if args.slots > 1:
+            from pool import serve
+            return serve(p, args.slots, args.context, tok, prepare, emit)
         emit(
             ready=True,
             max_named_sessions=0,

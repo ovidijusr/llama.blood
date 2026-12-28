@@ -33,6 +33,8 @@ pub struct Graph {
     priv tail: AttnTailPipes
     priv mm: MatmulPipes
     priv mm_pre: MatmulPrePipes
+    priv arena_base: u32
+    priv paired: bool
     priv streak: u32
     priv branching: bool
     priv draft: bool
@@ -171,6 +173,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         tail: p.tail,
         mm: p.mm,
         mm_pre: mm_pre,
+        arena_base: 0, paired: false,
         streak: 0,
         branching: false,
         draft: false,
@@ -310,7 +313,7 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
             e.params(2, [(li / 12).to_u32()])?
             e.dispatch([7u32, n, 1u32], [256u32, 1u32, 1u32])?
         }
-        let kv_off = li * layer_bytes
+        let kv_off = li * layer_bytes + gr.arena_base.to_u64()*256
         gr.mm_pre.prepare(e, gr.xn, n, c.n_embd)?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
@@ -728,7 +731,7 @@ priv fn Graph.muse_attention(gr: Graph, e: Enc, a: AttnParams, n: u32, layer: u6
     let window = if layer % 4 == 3 { 0u32 } else { 2048u32 }
     e.params(9, [window])?
     e.buf(10, gr.pos, 0)?
-    e.params(11, [if gr.branching { gr.rows } else { 0u32 }])?
+    e.params(11, [if gr.paired { 32u32 } else if gr.branching { gr.rows } else { 0u32 }])?
     e.dispatch([32u32, n, 1u32], [if split { 128u32 } else { 32u32 }, 1u32, 1u32])?
 }
 
@@ -767,7 +770,7 @@ pub fn Graph.restore_prompt(mut gr: Graph, kv: Buf, features: Buf, saved: u32, m
 /// Follow exact matches first. On a miss, consider only children of this
 /// parent. Glimmer reserves IDs from 200000 for control tokens. Row logits
 /// precede both the model scale (checked by the loader) and tanh softcap.
-priv fn prefer_close_draft(logits: Buf, vocab: u64, inputs: [u32], parents: [u64], mut actual: [u32], margin: f32) needs { GpuSys } fails { GpuError } {
+priv fn prefer_close_draft(logits: Buf, first: u64, vocab: u64, inputs: [u32], parents: [u64], mut actual: [u32], margin: f32) needs { GpuSys } fails { GpuError } {
     let row = 0u64
     let scratch: Vec<u8> = Vec.filled(4, 0u8)
     while row+1 < inputs.len() {
@@ -778,7 +781,7 @@ priv fn prefer_close_draft(logits: Buf, vocab: u64, inputs: [u32], parents: [u64
             if parents[i] == row && inputs[i] == best { next = i; break }
         }
         if next == 0 {
-            let base = row * vocab
+            let base = (first+row) * vocab
             logits.read((base + best.to_u64()) * 4, mut scratch)?
             let top = std.f32.from_bits(std.bytes.load_u32_le(scratch, 0))
             let gap = margin
@@ -806,11 +809,11 @@ test "draft margin prefers exact siblings, then the closest child, without chang
         logits.write(0, bytes)?
         let actual: Vec<u32> = [0u32, 200001, 200001, 200001]
         let parents: Vec<u64> = [0u64, 0, 0, 0]
-        prefer_close_draft(logits, 4, [3u32, 1, 2, 0], parents, mut actual, 0.15f32)?
+        prefer_close_draft(logits, 0, 4, [3u32, 1, 2, 0], parents, mut actual, 0.15f32)?
         assert actual[0] == 0
-        prefer_close_draft(logits, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.01f32)?
+        prefer_close_draft(logits, 0, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.01f32)?
         assert actual[0] == 0
-        prefer_close_draft(logits, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.15f32)?
+        prefer_close_draft(logits, 0, 4, [3u32, 1, 2, 200001], parents, mut actual, 0.15f32)?
         assert actual[0] == 2 && actual[2] == 200001
         logits.release()
     }
@@ -855,19 +858,8 @@ pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32, margin: f32
         for mask in masks { positions.push(mask) }
         gr.put_u32s(gr.pos, positions)?
     }
-    let e = gr.g.begin()?
-    gr.enc_prefill(e, width, pos, 0, gr.layers.len(), false)?
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), width, 6656, gr.config.norm_eps)?
-    e.barrier()?
-    gr.mat(e, gr.output, gr.xn, gr.logits, width, false)?
-    e.barrier()?
-    // Positive scaling and tanh preserve the greedy order.
-    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), width, gr.config.n_vocab)?
-    gr.finish(e)?
-    let raw: Vec<u8> = Vec.filled(width.to_u64()*4, 0u8)
-    gr.argmax.read(0, mut raw)?
-    let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..width.to_u64()]
-    if margin > 0.0f32 { prefer_close_draft(gr.logits, gr.config.n_vocab.to_u64(), inputs, parents, mut actual, margin)? }
+    let actual = gr.target_rows(width, pos)?
+    if margin > 0.0f32 { prefer_close_draft(gr.logits, 0, gr.config.n_vocab.to_u64(), inputs, parents, mut actual, margin)? }
     let result: Vec<u32> = []
     if gr.branching {
         gr.branching = false
@@ -880,7 +872,7 @@ pub fn Graph.verify_draft(mut gr: Graph, anchor: u32, accepted: u32, margin: f32
             if src == dst { continue }
             gr.taps.copy_from(dst*133120, gr.taps, src*133120, 133120)?
             for h in 0u64..104 {
-                let base = h*gr.cap_p.to_u64()+pos.to_u64()
+                let base = h*gr.cap_p.to_u64()+gr.arena_base.to_u64()+pos.to_u64()
                 gr.shared_k.copy_from((base+dst)*256, gr.shared_k, (base+src)*256, 256)?
                 gr.shared_v.copy_from((base+dst)*256, gr.shared_v, (base+src)*256, 256)?
             }
@@ -940,4 +932,152 @@ test "adaptive verification resets on request boundaries and low acceptance" {
     assert next_streak(16, 13, 2) == 2
     assert next_streak(16, 5, 2) == 0
     assert next_streak(8, 0, 2) == 0
+}
+
+priv fn Graph.target_rows(mut gr: Graph, width: u32, pos: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let e = gr.g.begin()?
+    gr.enc_prefill(e, width, pos, 0, gr.layers.len(), false)?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), width, 6656, gr.config.norm_eps)?
+    e.barrier()?
+    gr.mat(e, gr.output, gr.xn, gr.logits, width, false)?
+    e.barrier()?
+    // Positive scaling and tanh preserve the greedy order.
+    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), width, gr.config.n_vocab)?
+    gr.finish(e)?
+    let raw: Vec<u8> = Vec.filled(width.to_u64()*4, 0u8)
+    gr.argmax.read(0, mut raw)?
+    let actual: Vec<u32> = [std.bytes.load_u32_le(raw, i*4) for i in 0u64..width.to_u64()]
+    actual
+}
+
+/// The scheduler owns each lane until the request finishes. Only the live
+/// block of draft features needs saving across scheduler turns.
+pub struct MuseLane {
+    pub slot: u32
+    pub base: u32
+    pub len: u32
+    pub width: u32
+    pub streak: u32
+    pub features: Buf
+    pub anchor: u32
+    pub used: u32
+    pub margin: f32
+}
+
+pub fn Graph.load_lane(mut gr: Graph, lane: MuseLane) needs { GpuSys } fails { GpuError } {
+    draft_select(lane.slot)?
+    gr.arena_base = lane.base
+    gr.prefix_len = lane.len
+    gr.streak = lane.streak
+    gr.set_rows(lane.width)?
+    if lane.used > 0 { gr.taps.copy_from(0, lane.features, 0, lane.used.to_u64()*133120)? }
+}
+
+pub fn Graph.run_lane(mut gr: Graph, mut lane: MuseLane) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    gr.load_lane(lane)?
+    let result = gr.verify_draft(lane.anchor, lane.used, lane.margin)?
+    lane.len = gr.prefix_len
+    lane.streak = gr.streak
+    lane.width = gr.rows
+    lane.used = result.len().to_u32()
+    lane.features.copy_from(0, gr.taps, 0, result.len()*133120)?
+    result
+}
+
+pub fn MuseLane.narrow(lane: MuseLane) -> bool {
+    next_streak(lane.width, lane.used, lane.streak) < 2
+}
+
+/// Two independent eight-row DFlash trees share one target traversal.
+/// The draft contexts stay separate, including their rewind points.
+pub fn Graph.run_pair(mut gr: Graph, mut lanes: [MuseLane]) -> Vec<Vec<u32>> needs { GpuSys } fails { GpuError } {
+    if lanes.len() != 2 || lanes[0].slot == lanes[1].slot { fail GpuError { message: "invalid lane pair" } }
+    let tokens: Vec<u32> = []
+    let positions: Vec<u32> = []
+    let masks: Vec<u32> = []
+    let parents: Vec<u64> = []
+    let bases: Vec<u32> = []
+    for lane in lanes {
+        draft_select(lane.slot)?
+        let guesses: Vec<u32> = Vec.filled(7, 0u32)
+        lane.features.draft_step(lane.used, lane.len, lane.anchor, mut guesses)?
+        let start = tokens.len()
+        tokens.push(lane.anchor)
+        positions.push(lane.len)
+        parents.push(0)
+        masks.push(1)
+        bases.push((lane.base+lane.len)*128)
+        for i in 0u64..7u64 {
+            let tag = (guesses[i] >> 24).to_u64()
+            if tag > i+1 { fail GpuError { message: "bad parent" } }
+            let parent = if tag == 0 { i } else { tag-1 }
+            parents.push(parent)
+            positions.push(positions[start+parent]+1)
+            masks.push(masks[start+parent] | (1u32 << (i+1).to_u32()))
+            tokens.push(guesses[i] & 0xFFFFFF)
+            bases.push((lane.base+lane.len+i.to_u32()+1)*128)
+        }
+    }
+    for mask in masks { positions.push(mask) }
+    for lane in lanes { for _ in 0u32..8u32 { positions.push(lane.len) } }
+    for lane in lanes { for _ in 0u32..8u32 { positions.push(lane.base) } }
+    gr.set_rows(16)?
+    gr.check_ids(tokens)?
+    gr.put_u32s(gr.tokens, tokens)?
+    gr.put_u32s(gr.row_base, bases)?
+    gr.put_u32s(gr.pos, positions)?
+    gr.arena_base = 0
+    gr.mm = gr.mm.for_pair()
+    gr.paired = true
+    let winners = gr.target_rows(16, 0)?
+    gr.paired = false
+    let results: Vec<Vec<u32>> = []
+    for k in 0u64..2u64 {
+        let start = k*8
+        let actual = winners[start..start+8].to_vec()
+        let inputs = tokens[start..start+8].to_vec()
+        let tree = parents[start..start+8].to_vec()
+        if lanes[k].margin > 0.0f32 {
+            prefer_close_draft(gr.logits, start, gr.config.n_vocab.to_u64(), inputs, tree, mut actual, lanes[k].margin)?
+        }
+        let path = verified_path(inputs, tree, actual)
+        let result: Vec<u32> = []
+        for dst in 0u64..path.len() {
+            let src = path[dst]
+            result.push(actual[src])
+            lanes[k].features.copy_from(dst*133120, gr.taps, (start+src)*133120, 133120)?
+            if src == dst { continue }
+            for h in 0u64..104 {
+                let base = h*gr.cap_p.to_u64()+(lanes[k].base+lanes[k].len).to_u64()
+                gr.shared_k.copy_from((base+dst)*256, gr.shared_k, (base+src)*256, 256)?
+                gr.shared_v.copy_from((base+dst)*256, gr.shared_v, (base+src)*256, 256)?
+            }
+        }
+        lanes[k].streak = next_streak(lanes[k].width, lanes[k].used, lanes[k].streak)
+        lanes[k].width = 8
+        lanes[k].used = result.len().to_u32()
+        lanes[k].len += lanes[k].used
+        results.push(result)
+    }
+    results
+}
+
+/// Immediately after a full prefill tile, the target residuals are still
+/// live. Replay them in the follower's private DFlash context, then copy
+/// just the corresponding target K/V rows. No generated rows are shared.
+pub fn Graph.clone_tile(gr: Graph, follower: MuseLane) needs { GpuSys } fails { GpuError } {
+    let n = PREFILL_CHUNK
+    if gr.prefix_len < n || gr.arena_base == follower.base || gr.prefix_len-n > follower.len {
+        fail GpuError { message: "invalid shared prefill tile" }
+    }
+    draft_select(follower.slot)?
+    let empty: Vec<u32> = []
+    gr.taps.draft_step(n, gr.prefix_len, 0, mut empty)?
+    for h in 0u64..104 {
+        let start = h*gr.cap_p.to_u64()+(gr.prefix_len-n).to_u64()
+        let dst = (start+follower.base.to_u64())*256
+        let src = (start+gr.arena_base.to_u64())*256
+        gr.shared_k.copy_from(dst, gr.shared_k, src, n.to_u64()*256)?
+        gr.shared_v.copy_from(dst, gr.shared_v, src, n.to_u64()*256)?
+    }
 }

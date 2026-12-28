@@ -248,6 +248,11 @@ void bc_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uin
 
 #include <dlfcn.h>
 // CLI only. Keep the optional library outside the regular Metal build.
+static int (*draft_select)(unsigned);
+int32_t bc_draft_select(uint32_t slot) {
+    if (!draft_select || draft_select(slot)) return bc_fail("cannot select draft context");
+    return 0;
+}
 static int (*draft_wide)(const float *, unsigned, unsigned, unsigned, unsigned *);
 static int (*draft_step)(const float *, unsigned, unsigned, unsigned, unsigned *);
 int32_t bc_draft_open(const uint8_t *lib, size_t nl, const uint8_t *model, size_t nm,
@@ -259,6 +264,7 @@ int32_t bc_draft_open(const uint8_t *lib, size_t nl, const uint8_t *model, size_
     void *handle = dlopen(l,RTLD_NOW|RTLD_LOCAL);
     if (!handle) return bc_fail(dlerror());
     int (*start)(const char*,const char*,unsigned) = dlsym(handle,"muse_open");
+    draft_select = dlsym(handle,"muse_select");
     draft_step = dlsym(handle,"muse_step");
     draft_wide = dlsym(handle,"muse_step16");
     if (getenv("BLOOD_ADAPTIVE") && !draft_wide) return bc_fail("rebuild the DFlash plugin for adaptive width");

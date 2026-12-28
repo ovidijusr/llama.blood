@@ -8,13 +8,14 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv expand: Option<Pipe>, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv expand: Option<Pipe>, priv paired_expand: Option<Pipe>, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
     MatmulPipes {
         q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
+        paired_expand: if r == 16 && s.heads == 32 && s.kv_heads == 2 && g.info(6) == 1 { .Some(g.pipeline("muse_q6_pair_expand", s.consts())?) } else { .None },
         expand: if r == 8 && s.heads == 32 && s.kv_heads == 2 && g.info(6) == 1 { .Some(g.pipeline("muse_q6_expand", s.consts())?) } else { .None },
         q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", s.consts())?,
         q4_k: g.pipeline("mul_mm_dec_q4_K_r$r", s.consts())?,
@@ -51,4 +52,11 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
     e.dispatch([gx, 1u32, 1u32], [threads, 1u32, 1u32])?
+}
+
+
+pub fn MatmulPipes.for_pair(p: MatmulPipes) -> MatmulPipes {
+    let pair = p
+    pair.expand = p.paired_expand
+    pair
 }

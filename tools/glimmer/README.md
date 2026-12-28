@@ -259,3 +259,44 @@ matching complete 512-token prefill chunks and recomputes the tail.
 Unset the flag to reproduce the earlier benchmark configuration.
 With the flag set, check.py compares a changed suffix and a repeated
 long prompt against fresh generation after a reset.
+
+## Concurrent Glimmer requests
+
+The default one-slot worker keeps the original synchronous protocol. For
+two to four conversations use a multiplexed Muse client and set
+`BLOOD_SLOTS` and `BLOOD_CONTEXT` before starting the worker. Context is per
+slot, including BOS and the requested output budget. The maximum is 131072
+per slot and 262144 combined. Two slots of 65536 or four of 32768 keep the
+target KV allocation near 6.5 GiB. Separate DFlash contexts also use memory.
+Rebuild both the executable and draft library before using this mode.
+
+One worker owns all model tensors. It selects a free slot by longest exact
+token prefix, with least recent use breaking ties. A slot retains the
+prompt across requests until eviction or exit. This is automatic cache
+affinity, without a permanent agent identifier or a disk checkpoint.
+A conversation can miss if another request occupies its best slot.
+Long prefixes rewind to complete 512-token tiles. The anchor remains live.
+Only matching token IDs can reuse previously committed prompt positions.
+
+Prompt processing yields between tiles. When two active requests reach
+the same full tile with identical history, the worker can compute it once,
+copy the target K/V and replay the residuals into the other drafter.
+A leader can yield one tile once to let a follower catch up. Partial
+tiles and divergent branches are processed independently.
+
+The scheduler rotates through ready streams in pairs. Two narrow draft
+trees share a 16-row target dispatch with separate masks, offsets, positions,
+draft state and accepted paths. Adaptive wide rounds run separately.
+Cancellation takes effect at a scheduling boundary. The log reports slot
+index, reused and shared tokens, paired rounds and elapsed decode time.
+Shared tokens are part of the current prefill, separate from prior cache hits.
+Throughput and per-request latency should be measured separately.
+
+Run the four-client check in the Muse Python environment with the model
+and tokenizer paths as positional arguments. Use the same proposal and
+margin settings as the intended server.
+
+```sh
+BLOOD_M5_PROMPT=1 BLOOD_ADAPTIVE=1 BLOOD_TREE=0.9 BLOOD_DRAFT_MARGIN=0.15 \
+  python tools/glimmer/check_pool.py "$MODEL" "$TOKENIZER"
+```

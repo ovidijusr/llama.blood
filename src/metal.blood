@@ -2,6 +2,7 @@
 namespace bcpp
 
 pub shareable extern service GpuSys {
+    priv fn bc_draft_select(slot: u32) -> i32 = "bc_draft_select";
     priv fn bc_draft_open(lib: [u8], model: [u8], draft: [u8], cap: u32) -> i32 = "bc_draft_open";
     priv fn bc_draft_step(buf: u64, n: u32, pos: u32, anchor: u32, mut result: [u32]) -> i32 = "bc_draft_step";
     priv fn bc_last_error(mut buf: [u8]) -> u64 = "bc_last_error";
@@ -155,6 +156,8 @@ pub fn Enc.wait(e: Enc) -> GpuSpan needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_cb_wait(e.cb, mut t0, mut t1))?
     GpuSpan { start_ns: t0, end_ns: t1 }
 }
+
+pub fn draft_select(slot: u32) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_draft_select(slot))? }
 
 pub fn draft_open(lib: str, model: str, draft: str, cap: u32) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_draft_open(lib, model, draft, cap))?
